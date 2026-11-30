@@ -214,6 +214,20 @@ GetCaps(D3D10DDI_HADAPTER hAdapter,
       D3D11DDI_3DPIPELINESUPPORT_CAPS *caps =
          static_cast<D3D11DDI_3DPIPELINESUPPORT_CAPS *>(pData->pData);
       caps->Caps = d3d10_get_pipeline_support_caps();
+   } else if (pData->Type == D3D11DDICAPS_SHADER) {
+      if (pData->DataSize < sizeof(D3D11DDI_SHADER_CAPS))
+         return E_INVALIDARG;
+
+      D3D11DDI_SHADER_CAPS *caps =
+         static_cast<D3D11DDI_SHADER_CAPS *>(pData->pData);
+      if (d3d10_get_pipeline_support_caps() &
+          D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_11_0)) {
+         caps->Caps = D3D11DDICAPS_SHADER_DOUBLES |
+                      D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X;
+      }
+   } else if (pData->Type == D3D11DDICAPS_THREADING) {
+      if (pData->DataSize < sizeof(D3D11DDI_THREADING_CAPS))
+         return E_INVALIDARG;
    }
 
    return S_OK;

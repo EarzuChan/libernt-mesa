@@ -412,6 +412,7 @@ softpipe_transfer_unmap(struct pipe_context *pipe,
    if (transfer->usage & PIPE_MAP_WRITE) {
       /* Mark the texture as dirty to expire the tile caches. */
       spr->timestamp++;
+      softpipe_screen(pipe->screen)->timestamp++;
    }
 
    pipe_resource_reference(&transfer->resource, NULL);

@@ -108,6 +108,10 @@ static void APIENTRY CreateGeometryShaderWithStreamOutput11(
    const D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *pCreateData,
    D3D10DDI_HSHADER hShader, D3D10DDI_HRTSHADER hRTShader,
    const D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures);
+static void APIENTRY SetResourceMinLOD(
+   D3D10DDI_HDEVICE hDevice,
+   D3D10DDI_HRESOURCE hResource,
+   FLOAT MinLOD);
 #endif
 static void APIENTRY Flush(D3D10DDI_HDEVICE hDevice);
 static void APIENTRY CheckFormatSupport(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format,
@@ -120,22 +124,6 @@ static void APIENTRY SetTextFilterSize(D3D10DDI_HDEVICE hDevice, UINT Width, UIN
 
 
 #if SUPPORT_D3D11
-static bool
-ResourceIsD3D10Compatible(const D3D11DDIARG_CREATERESOURCE *pCreateResource)
-{
-   const UINT unsupported_misc =
-      D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS |
-      D3D11_DDI_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS |
-      D3D11_DDI_RESOURCE_MISC_BUFFER_STRUCTURED |
-      D3D11_DDI_RESOURCE_MISC_RESOURCE_CLAMP;
-
-   return pCreateResource->ResourceDimension != D3D11DDIRESOURCE_BUFFEREX &&
-          !(pCreateResource->BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) &&
-          !(pCreateResource->MiscFlags & unsupported_misc) &&
-          pCreateResource->ByteStride == 0;
-}
-
-
 static D3D10DDIARG_CREATERESOURCE
 ResourceArgs10(const D3D11DDIARG_CREATERESOURCE *pCreateResource)
 {
@@ -570,6 +558,40 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
          CreateGeometryShaderWithStreamOutput11;
       p11DeviceFuncs->pfnResourceConvert = ResourceCopy;
       p11DeviceFuncs->pfnResourceConvertRegion = ResourceCopyRegion;
+      p11DeviceFuncs->pfnDrawIndexedInstancedIndirect = DrawIndexedInstancedIndirect;
+      p11DeviceFuncs->pfnDrawInstancedIndirect = DrawInstancedIndirect;
+      p11DeviceFuncs->pfnHsSetShaderResources = HsSetShaderResources;
+      p11DeviceFuncs->pfnHsSetShader = HsSetShader;
+      p11DeviceFuncs->pfnHsSetSamplers = HsSetSamplers;
+      p11DeviceFuncs->pfnHsSetConstantBuffers = HsSetConstantBuffers;
+      p11DeviceFuncs->pfnDsSetShaderResources = DsSetShaderResources;
+      p11DeviceFuncs->pfnDsSetShader = DsSetShader;
+      p11DeviceFuncs->pfnDsSetSamplers = DsSetSamplers;
+      p11DeviceFuncs->pfnDsSetConstantBuffers = DsSetConstantBuffers;
+      p11DeviceFuncs->pfnCreateHullShader = CreateHullShader;
+      p11DeviceFuncs->pfnCreateDomainShader = CreateDomainShader;
+      p11DeviceFuncs->pfnCalcPrivateTessellationShaderSize = CalcPrivateTessellationShaderSize;
+      p11DeviceFuncs->pfnPsSetShaderWithIfaces = PsSetShaderWithIfaces;
+      p11DeviceFuncs->pfnVsSetShaderWithIfaces = VsSetShaderWithIfaces;
+      p11DeviceFuncs->pfnGsSetShaderWithIfaces = GsSetShaderWithIfaces;
+      p11DeviceFuncs->pfnHsSetShaderWithIfaces = HsSetShaderWithIfaces;
+      p11DeviceFuncs->pfnDsSetShaderWithIfaces = DsSetShaderWithIfaces;
+      p11DeviceFuncs->pfnCsSetShaderWithIfaces = CsSetShaderWithIfaces;
+      p11DeviceFuncs->pfnCreateComputeShader = CreateComputeShader;
+      p11DeviceFuncs->pfnCsSetShader = CsSetShader;
+      p11DeviceFuncs->pfnCsSetShaderResources = CsSetShaderResources;
+      p11DeviceFuncs->pfnCsSetSamplers = CsSetSamplers;
+      p11DeviceFuncs->pfnCsSetConstantBuffers = CsSetConstantBuffers;
+      p11DeviceFuncs->pfnCalcPrivateUnorderedAccessViewSize = CalcPrivateUnorderedAccessViewSize;
+      p11DeviceFuncs->pfnCreateUnorderedAccessView = CreateUnorderedAccessView;
+      p11DeviceFuncs->pfnDestroyUnorderedAccessView = DestroyUnorderedAccessView;
+      p11DeviceFuncs->pfnClearUnorderedAccessViewUint = ClearUnorderedAccessViewUint;
+      p11DeviceFuncs->pfnClearUnorderedAccessViewFloat = ClearUnorderedAccessViewFloat;
+      p11DeviceFuncs->pfnCsSetUnorderedAccessViews = CsSetUnorderedAccessViews;
+      p11DeviceFuncs->pfnDispatch = Dispatch;
+      p11DeviceFuncs->pfnDispatchIndirect = DispatchIndirect;
+      p11DeviceFuncs->pfnSetResourceMinLOD = SetResourceMinLOD;
+      p11DeviceFuncs->pfnCopyStructureCount = CopyStructureCount;
    }
 #endif
 
@@ -633,6 +655,22 @@ DestroyDevice(D3D10DDI_HDEVICE hDevice)   // IN
 
    pipe->bind_fs_state(pipe, NULL);
    pipe->bind_vs_state(pipe, NULL);
+   if (pipe->bind_gs_state)
+      pipe->bind_gs_state(pipe, NULL);
+   if (pipe->bind_tcs_state)
+      pipe->bind_tcs_state(pipe, NULL);
+   if (pipe->bind_tes_state)
+      pipe->bind_tes_state(pipe, NULL);
+   if (pipe->bind_compute_state)
+      pipe->bind_compute_state(pipe, NULL);
+   if (pipe->set_shader_images) {
+      const unsigned max_fs_imgs = MIN2(pipe->screen->shader_caps[MESA_SHADER_FRAGMENT].max_shader_images, 16u);
+      const unsigned max_cs_imgs = MIN2(pipe->screen->shader_caps[MESA_SHADER_COMPUTE].max_shader_images, 16u);
+      if (max_fs_imgs)
+         pipe->set_shader_images(pipe, MESA_SHADER_FRAGMENT, 0, 0, max_fs_imgs, NULL);
+      if (max_cs_imgs)
+         pipe->set_shader_images(pipe, MESA_SHADER_COMPUTE, 0, 0, max_cs_imgs, NULL);
+   }
    cso_unbind_context(pDevice->cso);
    cso_destroy_context(pDevice->cso);
 
@@ -676,6 +714,9 @@ DestroyDevice(D3D10DDI_HDEVICE hDevice)   // IN
       MESA_SHADER_FRAGMENT,
       MESA_SHADER_VERTEX,
       MESA_SHADER_GEOMETRY,
+      MESA_SHADER_TESS_CTRL,
+      MESA_SHADER_TESS_EVAL,
+      MESA_SHADER_COMPUTE,
    };
    for (mesa_shader_stage stage : stages) {
       const unsigned max_views = MIN2(
@@ -764,15 +805,17 @@ SetRenderTargets11(
    const UINT *pUAVInitialCounts,
    UINT UAVStartSlot, UINT NumUAVs, UINT UAVRangeStart, UINT UAVRangeSize)
 {
-   /* The runtime passes the UAV slots after the render targets on every
-    * call, with NULL handles for unbound slots.  Only an actual UAV binding
-    * needs output-merger UAV support. */
-   for (UINT i = 0; i < NumUAVs; ++i) {
-      if (phUnorderedAccessView && phUnorderedAccessView[i].pDrvPrivate) {
-         SetError(hDevice, DXGI_DDI_ERR_UNSUPPORTED);
-         return;
-      }
-   }
+   (void)UAVRangeStart;
+   (void)UAVRangeSize;
+   Device *pDevice = CastDevice(hDevice);
+
+   for (UINT i = 0; i < UAVStartSlot && i < 8u; ++i)
+      pDevice->ps_uavs[i] = NULL;
+   SetPsUnorderedAccessViews(pDevice, UAVStartSlot, NumUAVs,
+                             phUnorderedAccessView, pUAVInitialCounts);
+   for (UINT i = UAVStartSlot + NumUAVs; i < 8u; ++i)
+      pDevice->ps_uavs[i] = NULL;
+   pDevice->ps_uavs_dirty = true;
 
    SetRenderTargets(hDevice, phRenderTargetView, RTargets, ClearTargets,
                     hDepthStencilView);
@@ -796,13 +839,32 @@ CreateResource11(
    D3D10DDI_HRESOURCE hResource,
    D3D10DDI_HRTRESOURCE hRTResource)
 {
-   if (!ResourceIsD3D10Compatible(pCreateResource)) {
+   const UINT unsupported_misc =
+      ~(D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP |
+        D3D10_DDI_RESOURCE_MISC_SHARED |
+        D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT |
+        D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS |
+        D3D11_DDI_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS |
+        D3D11_DDI_RESOURCE_MISC_BUFFER_STRUCTURED |
+        D3D11_DDI_RESOURCE_MISC_RESOURCE_CLAMP |
+        D3D10_RESOURCE_MISC_SHARED_KEYEDMUTEX |
+        D3D10_RESOURCE_MISC_GDI_COMPATIBLE);
+
+   if (pCreateResource->MiscFlags & unsupported_misc) {
       SetError(hDevice, DXGI_DDI_ERR_UNSUPPORTED);
       return;
    }
 
    D3D10DDIARG_CREATERESOURCE args = ResourceArgs10(pCreateResource);
+   if (args.ResourceDimension == D3D11DDIRESOURCE_BUFFEREX)
+      args.ResourceDimension = D3D10DDIRESOURCE_BUFFER;
    CreateResource(hDevice, &args, hResource, hRTResource);
+
+   Resource *pRes = CastResource(hResource);
+   if (pRes) {
+      pRes->ByteStride = pCreateResource->ByteStride;
+      pRes->MiscFlags = pCreateResource->MiscFlags;
+   }
 }
 
 
@@ -824,8 +886,49 @@ CreateShaderResourceView11(
    D3D10DDI_HSHADERRESOURCEVIEW hShaderResourceView,
    D3D10DDI_HRTSHADERRESOURCEVIEW hRTShaderResourceView)
 {
-   if (pCreateShaderResourceView->ResourceDimension == D3D11DDIRESOURCE_BUFFEREX) {
-      SetError(hDevice, DXGI_DDI_ERR_UNSUPPORTED);
+   Resource *pRes = CastResource(pCreateShaderResourceView->hDrvResource);
+   if (pRes &&
+       (pCreateShaderResourceView->ResourceDimension == D3D11DDIRESOURCE_BUFFEREX ||
+        (pCreateShaderResourceView->ResourceDimension == D3D10DDIRESOURCE_BUFFER &&
+         (pRes->MiscFlags & D3D11_DDI_RESOURCE_MISC_BUFFER_STRUCTURED)))) {
+      struct pipe_context *pipe = CastPipeContext(hDevice);
+      ShaderResourceView *pSRView = CastShaderResourceView(hShaderResourceView);
+      struct pipe_resource *resource = pRes->resource;
+      if (!resource) {
+         SetError(hDevice, E_INVALIDARG);
+         return;
+      }
+
+      enum pipe_format format = PIPE_FORMAT_R32_UINT;
+      UINT elem_stride = sizeof(uint32_t);
+      UINT first_elem = 0;
+      UINT num_elems = 0;
+
+      if (pCreateShaderResourceView->ResourceDimension == D3D11DDIRESOURCE_BUFFEREX) {
+         first_elem = pCreateShaderResourceView->BufferEx.FirstElement;
+         num_elems = pCreateShaderResourceView->BufferEx.NumElements;
+         if (!(pCreateShaderResourceView->BufferEx.Flags & D3D11_BUFFEREX_SRV_FLAG_RAW)) {
+            format = FormatTranslateSupported(pipe->screen, pCreateShaderResourceView->Format,
+                                              false, PIPE_BUFFER, 0, PIPE_BIND_SAMPLER_VIEW);
+            if (format == PIPE_FORMAT_NONE) {
+               SetError(hDevice, DXGI_DDI_ERR_UNSUPPORTED);
+               return;
+            }
+            elem_stride = util_format_get_blocksize(format);
+         }
+      } else {
+         first_elem = pCreateShaderResourceView->Buffer.FirstElement;
+         num_elems = pCreateShaderResourceView->Buffer.NumElements;
+         elem_stride = pRes->ByteStride ? pRes->ByteStride : sizeof(uint32_t);
+      }
+
+      struct pipe_sampler_view desc = {};
+      u_sampler_view_default_template(&desc, resource, format);
+      desc.u.buf.offset = first_elem * elem_stride;
+      desc.u.buf.size = num_elems * elem_stride;
+      pSRView->handle = pipe->create_sampler_view(pipe, resource, &desc);
+      if (!pSRView->handle)
+         SetError(hDevice, E_OUTOFMEMORY);
       return;
    }
 
@@ -854,7 +957,8 @@ CreateDepthStencilView11(
    D3D10DDI_HDEPTHSTENCILVIEW hDepthStencilView,
    D3D10DDI_HRTDEPTHSTENCILVIEW hRTDepthStencilView)
 {
-   if (pCreateDepthStencilView->Flags) {
+   if (pCreateDepthStencilView->Flags &
+       ~(D3D11_DSV_READ_ONLY_DEPTH | D3D11_DSV_READ_ONLY_STENCIL)) {
       SetError(hDevice, DXGI_DDI_ERR_UNSUPPORTED);
       return;
    }
@@ -863,6 +967,18 @@ CreateDepthStencilView11(
       DepthStencilViewArgs10(pCreateDepthStencilView);
    CreateDepthStencilView(hDevice, &args, hDepthStencilView,
                           hRTDepthStencilView);
+}
+
+
+static void APIENTRY
+SetResourceMinLOD(
+   D3D10DDI_HDEVICE hDevice,
+   D3D10DDI_HRESOURCE hResource,
+   FLOAT MinLOD)
+{
+   (void)hDevice;
+   (void)hResource;
+   (void)MinLOD;
 }
 
 
@@ -1010,6 +1126,7 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
    if (format != PIPE_FORMAT_NONE) {
       supported = true;
       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
+      *pFormatCaps |= D3D11_1DDI_FORMAT_SUPPORT_SHADER_GATHER;
 
 #if SUPPORT_MSAA
       if (screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 4, 4,
@@ -1017,6 +1134,22 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
          *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
       }
 #endif
+   }
+
+   format = FormatTranslateSupported(screen, Format, false,
+                                     PIPE_BUFFER, 0,
+                                     PIPE_BIND_SAMPLER_VIEW);
+   if (format != PIPE_FORMAT_NONE) {
+      supported = true;
+      *pFormatCaps |= D3D11_1DDI_FORMAT_SUPPORT_BUFFER;
+   }
+
+   format = FormatTranslateSupported(screen, Format, false,
+                                     PIPE_TEXTURE_2D, 0,
+                                     PIPE_BIND_SHADER_IMAGE);
+   if (format != PIPE_FORMAT_NONE) {
+      supported = true;
+      *pFormatCaps |= D3D11_1DDI_FORMAT_SUPPORT_UAV_WRITES;
    }
 
    format = FormatTranslateSupported(screen, Format, false,

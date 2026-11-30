@@ -48,6 +48,7 @@ struct pipe_resource *d3d10_open_resource(
    const D3D10DDIARG_OPENRESOURCE *open_resource,
    void *runtime_resource, D3DKMT_HANDLE *allocation);
 void *d3d10_get_present_context(struct pipe_screen *screen);
+void d3d10_finish_present(struct pipe_context *pipe);
 UINT d3d10_get_pipeline_support_caps(void);
 bool d3d10_rotate_resource_identities(
    struct pipe_context *pipe, struct pipe_resource *const *resources,
@@ -246,6 +247,12 @@ void *
 d3d10_get_present_context(struct pipe_screen *screen)
 {
    return v3d_d3dkmt_present_context(screen);
+}
+
+void
+d3d10_finish_present(struct pipe_context *pipe)
+{
+   (void)pipe;
 }
 
 /* V3D samples cube map arrays, blends each render target independently,

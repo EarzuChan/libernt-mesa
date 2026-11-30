@@ -34,6 +34,7 @@
 #include "Draw.h"
 #include "State.h"
 #include "Shader.h"
+#include "ShaderNIR.h"
 #include "Query.h"
 
 #include "Debug.h"
@@ -65,6 +66,54 @@ update_velems(Device *pDevice)
    if (!pDevice->velems_changed)
       return;
 
+   if (pDevice->bound_vs && pDevice->bound_vs->is_nir) {
+      Shader *vs = pDevice->bound_vs;
+      ElementLayout *el = pDevice->element_layout;
+      struct cso_velems_state local_nir_velems = {};
+      struct cso_velems_state *dst = el ? &el->nir_velems : &local_nir_velems;
+
+      if (!el || el->cached_nir_vs != vs) {
+         memset(dst, 0, sizeof(*dst));
+         uint32_t const_mask = 0;
+         dst->count = vs->num_vs_inputs;
+         for (unsigned dloc = 0; dloc < dst->count && dloc < PIPE_MAX_ATTRIBS; ++dloc) {
+            bool matched = false;
+            if (el) {
+               for (unsigned i = 0; i < el->state.count; ++i) {
+                  const unsigned reg = el->input_registers[i];
+                  if (reg < PIPE_MAX_ATTRIBS && vs->vs_input_driver_loc[reg] == dloc) {
+                     dst->velems[dloc] = el->state.velems[i];
+                     if (el->constant_mask & (1u << i))
+                        const_mask |= (1u << dloc);
+                     matched = true;
+                     break;
+                  }
+               }
+            }
+            if (!matched) {
+               dst->velems[dloc].src_offset = 0;
+               dst->velems[dloc].vertex_buffer_index = 0;
+               dst->velems[dloc].src_format = PIPE_FORMAT_R32G32B32A32_FLOAT;
+               dst->velems[dloc].instance_divisor = 0;
+               const_mask |= (1u << dloc);
+            }
+         }
+         if (el) {
+            el->nir_constant_mask = const_mask;
+            el->cached_nir_vs = vs;
+         }
+      }
+
+      const uint32_t const_mask = el ? el->nir_constant_mask : ~0u;
+      for (unsigned i = 0; i < dst->count; ++i) {
+         dst->velems[i].src_stride = (const_mask & (1u << i)) ? 0 :
+            pDevice->vertex_strides[dst->velems[i].vertex_buffer_index];
+      }
+      cso_set_vertex_elements(pDevice->cso, dst);
+      pDevice->velems_changed = false;
+      return;
+   }
+
    state = pDevice->element_layout ? &pDevice->element_layout->state
                                    : &empty_state;
    if (pDevice->element_layout) {
@@ -88,7 +137,7 @@ update_velems(Device *pDevice)
 static void
 ScanShaderOutputs(Shader *pShader)
 {
-   if (!pShader->position_checked) {
+   if (!pShader->position_checked && pShader->state.tokens) {
       struct tgsi_shader_info info;
 
       tgsi_scan_shader(pShader->state.tokens, &info);
@@ -108,14 +157,15 @@ static void
 ResolveRasterizerVariant(Device *pDevice)
 {
    struct pipe_context *pipe = pDevice->pipe;
-   Shader *last = pDevice->bound_gs ? pDevice->bound_gs : pDevice->bound_vs;
+   Shader *last = pDevice->bound_gs ? pDevice->bound_gs
+                : (pDevice->bound_ds ? pDevice->bound_ds : pDevice->bound_vs);
    bool discard = false;
    unsigned clips = 0;
    void *handle;
    void *(*variants)[PIPE_MAX_CLIP_PLANES + 1];
    struct pipe_rasterizer_state state;
 
-   if (last && last->state.tokens) {
+   if (last && (last->state.tokens || last->is_nir)) {
       ScanShaderOutputs(last);
       discard = !last->writes_position;
       clips = last->clip_distances;
@@ -178,7 +228,7 @@ static void
 ResolveState(Device *pDevice)
 {
    if (pDevice->bound_empty_gs && pDevice->bound_vs &&
-       pDevice->bound_vs->state.tokens) {
+       (pDevice->bound_vs->state.tokens || pDevice->bound_vs->is_nir)) {
       Shader *gs = pDevice->bound_empty_gs;
       Shader *vs = pDevice->bound_vs;
       bool remapped = false;
@@ -197,11 +247,18 @@ ResolveState(Device *pDevice)
          gs->output_resolved = true;
       }
       if (pDevice->so_variant_vs != vs || pDevice->so_variant_gs != gs) {
-         struct pipe_shader_state state = vs->state;
          void *previous = pDevice->so_variant_handle;
 
-         state.stream_output = gs->state.stream_output;
-         pDevice->so_variant_handle = pipe->create_vs_state(pipe, &state);
+         if (vs->is_nir) {
+#if HAVE_VKD3D_SHADER
+            pDevice->so_variant_handle =
+               ShaderCreatePipeStateFromNIR(pDevice, vs, &gs->state.stream_output, 0, 0);
+#endif
+         } else {
+            struct pipe_shader_state state = vs->state;
+            state.stream_output = gs->state.stream_output;
+            pDevice->so_variant_handle = pipe->create_vs_state(pipe, &state);
+         }
          pDevice->so_variant_vs = vs;
          pDevice->so_variant_gs = gs;
          pipe->bind_vs_state(pipe, pDevice->so_variant_handle);
@@ -212,11 +269,15 @@ ResolveState(Device *pDevice)
       }
       pipe->bind_gs_state(pipe, NULL);
    }
+   ResolveDomainShaderVariant(pDevice);
    update_velems(pDevice);
    ResolveRasterizerVariant(pDevice);
    ResolveShaderResources(pDevice, MESA_SHADER_VERTEX, pDevice->bound_vs);
+   ResolveShaderResources(pDevice, MESA_SHADER_TESS_CTRL, pDevice->bound_hs);
+   ResolveShaderResources(pDevice, MESA_SHADER_TESS_EVAL, pDevice->bound_ds);
    ResolveShaderResources(pDevice, MESA_SHADER_GEOMETRY, pDevice->bound_gs);
    ResolveShaderResources(pDevice, MESA_SHADER_FRAGMENT, pDevice->bound_ps);
+   ResolveStageUnorderedAccessViews(pDevice, MESA_SHADER_FRAGMENT);
 
    if (pDevice->vbuffers_changed) {
       cso_set_vertex_buffers(pDevice->cso, PIPE_MAX_ATTRIBS, pDevice->vertex_buffers);
@@ -548,4 +609,133 @@ DrawAuto(D3D10DDI_HDEVICE hDevice)  // IN
 
    struct pipe_draw_start_count_bias draw = {};
    cso_draw_vbo(pDevice->cso, &info, 0, &indirect, &draw, 1);
+}
+
+
+void APIENTRY
+DrawInstancedIndirect(
+   D3D10DDI_HDEVICE hDevice,
+   D3D10DDI_HRESOURCE hBufferForArgs,
+   UINT AlignedByteOffsetForArgs)
+{
+   Device *pDevice = CastDevice(hDevice);
+   struct pipe_resource *args_buf = CastPipeResource(hBufferForArgs);
+   if (!args_buf || DrawSkipped(pDevice))
+      return;
+
+   assert(pDevice->primitive < MESA_PRIM_COUNT);
+   ResolveState(pDevice);
+
+   struct pipe_draw_info info;
+   util_draw_init_info(&info);
+   info.mode = pDevice->primitive;
+
+   struct pipe_draw_indirect_info indirect = {};
+   indirect.buffer = args_buf;
+   indirect.offset = AlignedByteOffsetForArgs;
+   indirect.stride = 4 * sizeof(uint32_t);
+   indirect.draw_count = 1;
+
+   struct pipe_draw_start_count_bias draw = {};
+   cso_draw_vbo(pDevice->cso, &info, 0, &indirect, &draw, 1);
+}
+
+
+void APIENTRY
+DrawIndexedInstancedIndirect(
+   D3D10DDI_HDEVICE hDevice,
+   D3D10DDI_HRESOURCE hBufferForArgs,
+   UINT AlignedByteOffsetForArgs)
+{
+   Device *pDevice = CastDevice(hDevice);
+   struct pipe_resource *args_buf = CastPipeResource(hBufferForArgs);
+   if (!args_buf || !pDevice->index_buffer || DrawSkipped(pDevice))
+      return;
+
+   assert(pDevice->primitive < MESA_PRIM_COUNT);
+   ResolveState(pDevice);
+
+   struct pipe_draw_info info;
+   util_draw_init_info(&info);
+   info.index_size = pDevice->index_size;
+   info.mode = pDevice->primitive;
+   info.index.resource = pDevice->index_buffer;
+   info.primitive_restart = true;
+   info.restart_index = pDevice->restart_index;
+
+   struct pipe_draw_indirect_info indirect = {};
+   indirect.buffer = args_buf;
+   indirect.offset = AlignedByteOffsetForArgs;
+   indirect.stride = 5 * sizeof(uint32_t);
+   indirect.draw_count = 1;
+
+   struct pipe_draw_start_count_bias draw = {};
+   draw.start = pDevice->ib_offset / pDevice->index_size;
+   cso_draw_vbo(pDevice->cso, &info, 0, &indirect, &draw, 1);
+}
+
+
+void APIENTRY
+Dispatch(
+   D3D10DDI_HDEVICE hDevice,
+   UINT ThreadGroupCountX,
+   UINT ThreadGroupCountY,
+   UINT ThreadGroupCountZ)
+{
+   Device *pDevice = CastDevice(hDevice);
+   struct pipe_context *pipe = pDevice->pipe;
+   if (!pipe->launch_grid || !pDevice->bound_cs ||
+       !ThreadGroupCountX || !ThreadGroupCountY || !ThreadGroupCountZ)
+      return;
+   if (pDevice->predicate_emulated && !CheckPredicate(pDevice))
+      return;
+   if (ShaderResourcesExceedLimit(pDevice, MESA_SHADER_COMPUTE, pDevice->bound_cs))
+      return;
+
+   ResolveShaderResources(pDevice, MESA_SHADER_COMPUTE, pDevice->bound_cs);
+   ResolveStageUnorderedAccessViews(pDevice, MESA_SHADER_COMPUTE);
+
+   struct pipe_grid_info grid = {};
+   grid.block[0] = MAX2(pDevice->bound_cs->cs_block_size[0], 1u);
+   grid.block[1] = MAX2(pDevice->bound_cs->cs_block_size[1], 1u);
+   grid.block[2] = MAX2(pDevice->bound_cs->cs_block_size[2], 1u);
+   grid.grid[0] = ThreadGroupCountX;
+   grid.grid[1] = ThreadGroupCountY;
+   grid.grid[2] = ThreadGroupCountZ;
+   pipe->launch_grid(pipe, &grid);
+
+   if (pipe->memory_barrier)
+      pipe->memory_barrier(pipe, PIPE_BARRIER_ALL);
+}
+
+
+void APIENTRY
+DispatchIndirect(
+   D3D10DDI_HDEVICE hDevice,
+   D3D10DDI_HRESOURCE hBufferForArgs,
+   UINT AlignedByteOffsetForArgs)
+{
+   Device *pDevice = CastDevice(hDevice);
+   struct pipe_context *pipe = pDevice->pipe;
+   struct pipe_resource *args_buf = CastPipeResource(hBufferForArgs);
+   if (!pipe->launch_grid || !pDevice->bound_cs || !args_buf)
+      return;
+   if (pDevice->predicate_emulated && !CheckPredicate(pDevice))
+      return;
+   if (ShaderResourcesExceedLimit(pDevice, MESA_SHADER_COMPUTE, pDevice->bound_cs))
+      return;
+
+   ResolveShaderResources(pDevice, MESA_SHADER_COMPUTE, pDevice->bound_cs);
+   ResolveStageUnorderedAccessViews(pDevice, MESA_SHADER_COMPUTE);
+
+   struct pipe_grid_info grid = {};
+   grid.block[0] = MAX2(pDevice->bound_cs->cs_block_size[0], 1u);
+   grid.block[1] = MAX2(pDevice->bound_cs->cs_block_size[1], 1u);
+   grid.block[2] = MAX2(pDevice->bound_cs->cs_block_size[2], 1u);
+   grid.indirect = args_buf;
+   grid.indirect_offset = AlignedByteOffsetForArgs;
+   pipe->launch_grid(pipe, &grid);
+
+   if (pipe->memory_barrier)
+      pipe->memory_barrier(pipe, PIPE_BARRIER_ALL);
 }

@@ -32,6 +32,7 @@
 
 
 #include "Shader.h"
+#include "ShaderNIR.h"
 #include "ShaderParse.h"
 #include "State.h"
 #include "Query.h"
@@ -41,6 +42,7 @@
 
 #include "tgsi/tgsi_ureg.h"
 #include "util/u_gen_mipmap.h"
+#include "util/u_pack_color.h"
 #include "util/u_sampler.h"
 #include "util/format/u_format.h"
 
@@ -321,10 +323,23 @@ DestroyShader(D3D10DDI_HDEVICE hDevice,   // IN
 
    if (pDevice->bound_vs == pShader)
       pDevice->bound_vs = NULL;
+   if (pDevice->bound_hs == pShader)
+      pDevice->bound_hs = NULL;
+   if (pDevice->bound_ds == pShader) {
+      pDevice->bound_ds = NULL;
+      pDevice->bound_ds_handle = NULL;
+   }
    if (pDevice->bound_gs == pShader)
       pDevice->bound_gs = NULL;
    if (pDevice->bound_ps == pShader)
       pDevice->bound_ps = NULL;
+   if (pDevice->bound_cs == pShader)
+      pDevice->bound_cs = NULL;
+
+   if (pDevice->element_layout && pDevice->element_layout->cached_nir_vs == pShader) {
+      pDevice->element_layout->cached_nir_vs = NULL;
+      pDevice->velems_changed = true;
+   }
 
    if (pDevice->so_variant_handle &&
        (pDevice->so_variant_vs == pShader || pDevice->so_variant_gs == pShader)) {
@@ -333,6 +348,11 @@ DestroyShader(D3D10DDI_HDEVICE hDevice,   // IN
       pDevice->so_variant_vs = NULL;
       pDevice->so_variant_gs = NULL;
    }
+
+#if HAVE_VKD3D_SHADER
+   if (pShader->is_nir)
+      ShaderDestroyNIR(pDevice, pShader);
+#endif
 
    if (pShader->handle) {
       switch (pShader->type) {
@@ -345,13 +365,27 @@ DestroyShader(D3D10DDI_HDEVICE hDevice,   // IN
       case MESA_SHADER_GEOMETRY:
          pipe->delete_gs_state(pipe, pShader->handle);
          break;
+      case MESA_SHADER_TESS_CTRL:
+         if (pipe->delete_tcs_state)
+            pipe->delete_tcs_state(pipe, pShader->handle);
+         break;
+      case MESA_SHADER_TESS_EVAL:
+         if (pipe->delete_tes_state)
+            pipe->delete_tes_state(pipe, pShader->handle);
+         break;
+      case MESA_SHADER_COMPUTE:
+         if (pipe->delete_compute_state)
+            pipe->delete_compute_state(pipe, pShader->handle);
+         break;
       default:
          assert(0);
       }
+      pShader->handle = NULL;
    }
 
    if (pShader->state.tokens) {
       ureg_free_tokens(pShader->state.tokens);
+      pShader->state.tokens = NULL;
    }
 }
 
@@ -585,6 +619,18 @@ CreateVertexShader(D3D10DDI_HDEVICE hDevice,                                  //
    pShader->output_resolved = true;
 
    memset(&pShader->state, 0, sizeof pShader->state);
+#if HAVE_VKD3D_SHADER
+   if (ShaderShouldUseNIR(pCode)) {
+      if (!ShaderCompileNIR(pDevice, pShader, MESA_SHADER_VERTEX, pCode, pSignatures, NULL)) {
+         SetError(hDevice, E_FAIL);
+         return;
+      }
+      pShader->handle = ShaderCreatePipeStateFromNIR(pDevice, pShader, NULL, 0, 0);
+      if (!pShader->handle)
+         SetError(hDevice, E_FAIL);
+      return;
+   }
+#endif
    pShader->state.tokens = Shader_tgsi_translate(
       pCode, pShader->output_mapping, &pShader->resources,
       UseLegacyTextureOpcodes(pDevice, MESA_SHADER_VERTEX));
@@ -616,6 +662,10 @@ VsSetShader(D3D10DDI_HDEVICE hDevice,  // IN
    Shader *pShader = CastShader(hShader);
    void *state = CastPipeShader(hShader);
 
+   if (pDevice->bound_vs != pShader &&
+       ((pDevice->bound_vs && pDevice->bound_vs->is_nir) || (pShader && pShader->is_nir))) {
+      pDevice->velems_changed = true;
+   }
    pDevice->bound_vs = pShader;
    pDevice->sampler_views_dirty[MESA_SHADER_VERTEX] = true;
    if (!state) {
@@ -725,6 +775,18 @@ CreateGeometryShader(D3D10DDI_HDEVICE hDevice,                                //
    pShader->output_resolved = true;
 
    memset(&pShader->state, 0, sizeof pShader->state);
+#if HAVE_VKD3D_SHADER
+   if (ShaderShouldUseNIR(pShaderCode)) {
+      if (!ShaderCompileNIR(pDevice, pShader, MESA_SHADER_GEOMETRY, pShaderCode, pSignatures, NULL)) {
+         SetError(hDevice, E_FAIL);
+         return;
+      }
+      pShader->handle = ShaderCreatePipeStateFromNIR(pDevice, pShader, NULL, 0, 0);
+      if (!pShader->handle)
+         SetError(hDevice, E_FAIL);
+      return;
+   }
+#endif
    pShader->state.tokens = Shader_tgsi_translate(
       pShaderCode, pShader->output_mapping, &pShader->resources,
       UseLegacyTextureOpcodes(pDevice, MESA_SHADER_GEOMETRY));
@@ -757,10 +819,11 @@ GsSetShader(D3D10DDI_HDEVICE hDevice,  // IN
 
    assert(pipe->bind_gs_state);
 
-   pDevice->gs_bound = pShader && pShader->state.tokens;
+   const bool has_code = pShader && (pShader->state.tokens != NULL || pShader->is_nir);
+   pDevice->gs_bound = has_code;
    pDevice->bound_gs = pDevice->gs_bound ? pShader : NULL;
    pDevice->sampler_views_dirty[MESA_SHADER_GEOMETRY] = true;
-   if (pShader && !pShader->state.tokens) {
+   if (pShader && !has_code) {
       pDevice->bound_empty_gs = pShader;
       pipe->bind_gs_state(pipe, NULL);
    } else {
@@ -915,14 +978,25 @@ CreateGeometryShaderWithStreamOutputStrides(
 
    memset(&pShader->state, 0, sizeof pShader->state);
    if (pData->pShaderCode) {
-      pShader->state.tokens = Shader_tgsi_translate(pData->pShaderCode,
-                                                    pShader->output_mapping,
-                                                    &pShader->resources,
-                                                    UseLegacyTextureOpcodes(
-                                                       pDevice,
-                                                       MESA_SHADER_GEOMETRY));
+#if HAVE_VKD3D_SHADER
+      if (ShaderShouldUseNIR(pData->pShaderCode)) {
+         if (!ShaderCompileNIR(pDevice, pShader, MESA_SHADER_GEOMETRY,
+                               pData->pShaderCode, pSignatures, NULL)) {
+            SetError(hDevice, E_FAIL);
+            return;
+         }
+      } else
+#endif
+      {
+         pShader->state.tokens = Shader_tgsi_translate(pData->pShaderCode,
+                                                       pShader->output_mapping,
+                                                       &pShader->resources,
+                                                       UseLegacyTextureOpcodes(
+                                                          pDevice,
+                                                          MESA_SHADER_GEOMETRY));
+      }
    }
-   pShader->output_resolved = (pShader->state.tokens != NULL);
+   pShader->output_resolved = (pShader->state.tokens != NULL || pShader->is_nir);
 
    for (unsigned i = 0; i < pData->NumEntries; ++i) {
       CONST D3D10DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY* pOutputStreamDecl =
@@ -977,7 +1051,12 @@ CreateGeometryShaderWithStreamOutputStrides(
       }
    }
 
-   if (pShader->state.tokens)
+   if (pShader->is_nir) {
+#if HAVE_VKD3D_SHADER
+      pShader->handle = ShaderCreatePipeStateFromNIR(
+         pDevice, pShader, &pShader->state.stream_output, 0, 0);
+#endif
+   } else if (pShader->state.tokens)
       pShader->handle = pipe->create_gs_state(pipe, &pShader->state);
    else
       pShader->handle = NULL;
@@ -1077,6 +1156,18 @@ CreatePixelShader(D3D10DDI_HDEVICE hDevice,                                // IN
    pShader->output_resolved = true;
 
    memset(&pShader->state, 0, sizeof pShader->state);
+#if HAVE_VKD3D_SHADER
+   if (ShaderShouldUseNIR(pShaderCode)) {
+      if (!ShaderCompileNIR(pDevice, pShader, MESA_SHADER_FRAGMENT, pShaderCode, pSignatures, NULL)) {
+         SetError(hDevice, E_FAIL);
+         return;
+      }
+      pShader->handle = ShaderCreatePipeStateFromNIR(pDevice, pShader, NULL, 0, 0);
+      if (!pShader->handle)
+         SetError(hDevice, E_FAIL);
+      return;
+   }
+#endif
    pShader->state.tokens = Shader_tgsi_translate(pShaderCode,
                                                  pShader->output_mapping,
                                                  &pShader->resources,
@@ -1491,7 +1582,7 @@ DestroyShaderResourceView(D3D10DDI_HDEVICE hDevice,                           //
    struct pipe_context *pipe = pDevice->pipe;
 
    for (unsigned stage = 0; stage < MESA_SHADER_STAGES; ++stage) {
-      for (unsigned i = 0; i < PIPE_MAX_SHADER_SAMPLER_VIEWS; ++i) {
+      for (unsigned i = 0; i < D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; ++i) {
          if (pDevice->sampler_views[stage][i] == pSRView->handle) {
             pDevice->sampler_views[stage][i] = NULL;
             pDevice->sampler_views_dirty[stage] = true;
@@ -1543,7 +1634,7 @@ GenMips(D3D10DDI_HDEVICE hDevice,                           // IN
 unsigned
 ShaderFindOutputMapping(Shader *shader, unsigned registerIndex)
 {
-   if (!shader || !shader->state.tokens)
+   if (!shader || (!shader->state.tokens && !shader->is_nir))
       return registerIndex;
 
    for (unsigned i = 0; i < PIPE_MAX_SHADER_OUTPUTS; ++i) {
@@ -1551,4 +1642,705 @@ ShaderFindOutputMapping(Shader *shader, unsigned registerIndex)
          return i;
    }
    return registerIndex;
+}
+
+
+SIZE_T APIENTRY
+CalcPrivateTessellationShaderSize(
+   D3D10DDI_HDEVICE hDevice,
+   const UINT *pShaderCode,
+   const D3D11DDIARG_TESSELLATION_IO_SIGNATURES *pSignatures)
+{
+   (void)hDevice;
+   (void)pShaderCode;
+   (void)pSignatures;
+   return sizeof(Shader);
+}
+
+
+void APIENTRY
+CreateHullShader(
+   D3D10DDI_HDEVICE hDevice,
+   const UINT *pShaderCode,
+   D3D10DDI_HSHADER hShader,
+   D3D10DDI_HRTSHADER hRTShader,
+   const D3D11DDIARG_TESSELLATION_IO_SIGNATURES *pSignatures)
+{
+   (void)hRTShader;
+   Device *pDevice = CastDevice(hDevice);
+   Shader *pShader = CastShader(hShader);
+
+   pShader->type = MESA_SHADER_TESS_CTRL;
+#if HAVE_VKD3D_SHADER
+   if (ShaderCompileNIR(pDevice, pShader, MESA_SHADER_TESS_CTRL, pShaderCode, NULL, pSignatures)) {
+      pShader->handle = ShaderCreatePipeStateFromNIR(pDevice, pShader, NULL, 0, 0);
+      if (pShader->handle)
+         return;
+   }
+#else
+   (void)pDevice;
+   (void)pShaderCode;
+   (void)pSignatures;
+#endif
+   SetError(hDevice, E_FAIL);
+}
+
+
+void APIENTRY
+CreateDomainShader(
+   D3D10DDI_HDEVICE hDevice,
+   const UINT *pShaderCode,
+   D3D10DDI_HSHADER hShader,
+   D3D10DDI_HRTSHADER hRTShader,
+   const D3D11DDIARG_TESSELLATION_IO_SIGNATURES *pSignatures)
+{
+   (void)hRTShader;
+   Device *pDevice = CastDevice(hDevice);
+   Shader *pShader = CastShader(hShader);
+
+   pShader->type = MESA_SHADER_TESS_EVAL;
+#if HAVE_VKD3D_SHADER
+   if (ShaderCompileNIR(pDevice, pShader, MESA_SHADER_TESS_EVAL, pShaderCode, NULL, pSignatures)) {
+      pShader->handle = ShaderCreatePipeStateFromNIR(pDevice, pShader, NULL, 3u, 1u);
+      if (pShader->handle) {
+         pShader->ds_variants[2][0] = pShader->handle;
+         return;
+      }
+   }
+#else
+   (void)pDevice;
+   (void)pShaderCode;
+   (void)pSignatures;
+#endif
+   SetError(hDevice, E_FAIL);
+}
+
+
+void
+ResolveDomainShaderVariant(Device *pDevice)
+{
+   if (!pDevice || !pDevice->pipe || !pDevice->pipe->bind_tes_state)
+      return;
+
+   Shader *ds = pDevice->bound_ds;
+   if (!ds || !ds->is_nir)
+      return;
+
+   Shader *hs = pDevice->bound_hs;
+   unsigned out_prim = (hs && hs->tess_output_prim >= 1 && hs->tess_output_prim <= 4)
+      ? hs->tess_output_prim : 3u;
+   unsigned part = (hs && hs->tess_partitioning >= 1 && hs->tess_partitioning <= 4)
+      ? hs->tess_partitioning : 1u;
+
+   void *variant = ds->ds_variants[out_prim - 1][part - 1];
+#if HAVE_VKD3D_SHADER
+   if (!variant) {
+      variant = ShaderCreatePipeStateFromNIR(pDevice, ds, NULL, out_prim, part);
+      ds->ds_variants[out_prim - 1][part - 1] = variant;
+   }
+#endif
+   if (!variant)
+      variant = ds->handle;
+
+   if (variant != pDevice->bound_ds_handle) {
+      pDevice->pipe->bind_tes_state(pDevice->pipe, variant);
+      pDevice->bound_ds_handle = variant;
+   }
+}
+
+
+void APIENTRY
+HsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
+{
+   Device *pDevice = CastDevice(hDevice);
+   struct pipe_context *pipe = pDevice->pipe;
+   Shader *pShader = CastShader(hShader);
+   void *state = CastPipeShader(hShader);
+
+   pDevice->bound_hs = state ? pShader : NULL;
+   pDevice->sampler_views_dirty[MESA_SHADER_TESS_CTRL] = true;
+   if (pipe->bind_tcs_state)
+      pipe->bind_tcs_state(pipe, state);
+}
+
+
+void APIENTRY
+HsSetShaderResources(D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumViews,
+                     const D3D10DDI_HSHADERRESOURCEVIEW *phShaderResourceViews)
+{
+   SetShaderResources(MESA_SHADER_TESS_CTRL, hDevice, Offset, NumViews, phShaderResourceViews);
+}
+
+
+void APIENTRY
+HsSetSamplers(D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumSamplers,
+              const D3D10DDI_HSAMPLER *phSamplers)
+{
+   SetSamplers(MESA_SHADER_TESS_CTRL, hDevice, Offset, NumSamplers, phSamplers);
+}
+
+
+void APIENTRY
+HsSetConstantBuffers(D3D10DDI_HDEVICE hDevice, UINT StartBuffer, UINT NumBuffers,
+                     const D3D10DDI_HRESOURCE *phBuffers)
+{
+   SetConstantBuffers(MESA_SHADER_TESS_CTRL, hDevice, StartBuffer, NumBuffers, phBuffers);
+}
+
+
+void APIENTRY
+DsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
+{
+   Device *pDevice = CastDevice(hDevice);
+   struct pipe_context *pipe = pDevice->pipe;
+   Shader *pShader = CastShader(hShader);
+   void *state = CastPipeShader(hShader);
+
+   pDevice->bound_ds = state ? pShader : NULL;
+   pDevice->bound_ds_handle = state;
+   pDevice->sampler_views_dirty[MESA_SHADER_TESS_EVAL] = true;
+   if (pipe->bind_tes_state)
+      pipe->bind_tes_state(pipe, state);
+}
+
+
+void APIENTRY
+DsSetShaderResources(D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumViews,
+                     const D3D10DDI_HSHADERRESOURCEVIEW *phShaderResourceViews)
+{
+   SetShaderResources(MESA_SHADER_TESS_EVAL, hDevice, Offset, NumViews, phShaderResourceViews);
+}
+
+
+void APIENTRY
+DsSetSamplers(D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumSamplers,
+              const D3D10DDI_HSAMPLER *phSamplers)
+{
+   SetSamplers(MESA_SHADER_TESS_EVAL, hDevice, Offset, NumSamplers, phSamplers);
+}
+
+
+void APIENTRY
+DsSetConstantBuffers(D3D10DDI_HDEVICE hDevice, UINT StartBuffer, UINT NumBuffers,
+                     const D3D10DDI_HRESOURCE *phBuffers)
+{
+   SetConstantBuffers(MESA_SHADER_TESS_EVAL, hDevice, StartBuffer, NumBuffers, phBuffers);
+}
+
+
+void APIENTRY
+CreateComputeShader(
+   D3D10DDI_HDEVICE hDevice,
+   const UINT *pShaderCode,
+   D3D10DDI_HSHADER hShader,
+   D3D10DDI_HRTSHADER hRTShader)
+{
+   (void)hRTShader;
+   Device *pDevice = CastDevice(hDevice);
+   Shader *pShader = CastShader(hShader);
+
+   pShader->type = MESA_SHADER_COMPUTE;
+#if HAVE_VKD3D_SHADER
+   if (ShaderCompileNIR(pDevice, pShader, MESA_SHADER_COMPUTE, pShaderCode, NULL, NULL)) {
+      pShader->handle = ShaderCreatePipeStateFromNIR(pDevice, pShader, NULL, 0, 0);
+      if (pShader->handle)
+         return;
+   }
+#else
+   (void)pDevice;
+   (void)pShaderCode;
+#endif
+   SetError(hDevice, E_FAIL);
+}
+
+
+void APIENTRY
+CsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
+{
+   Device *pDevice = CastDevice(hDevice);
+   struct pipe_context *pipe = pDevice->pipe;
+   Shader *pShader = CastShader(hShader);
+   void *state = CastPipeShader(hShader);
+
+   pDevice->bound_cs = state ? pShader : NULL;
+   pDevice->sampler_views_dirty[MESA_SHADER_COMPUTE] = true;
+   if (pipe->bind_compute_state)
+      pipe->bind_compute_state(pipe, state);
+}
+
+
+void APIENTRY
+CsSetShaderResources(D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumViews,
+                     const D3D10DDI_HSHADERRESOURCEVIEW *phShaderResourceViews)
+{
+   SetShaderResources(MESA_SHADER_COMPUTE, hDevice, Offset, NumViews, phShaderResourceViews);
+}
+
+
+void APIENTRY
+CsSetSamplers(D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumSamplers,
+              const D3D10DDI_HSAMPLER *phSamplers)
+{
+   SetSamplers(MESA_SHADER_COMPUTE, hDevice, Offset, NumSamplers, phSamplers);
+}
+
+
+void APIENTRY
+CsSetConstantBuffers(D3D10DDI_HDEVICE hDevice, UINT StartBuffer, UINT NumBuffers,
+                     const D3D10DDI_HRESOURCE *phBuffers)
+{
+   SetConstantBuffers(MESA_SHADER_COMPUTE, hDevice, StartBuffer, NumBuffers, phBuffers);
+}
+
+
+void APIENTRY
+PsSetShaderWithIfaces(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader,
+                      UINT NumClassInstances, const UINT *pIfaces,
+                      const D3D11DDIARG_POINTERDATA *pPointerData)
+{
+   (void)NumClassInstances;
+   (void)pIfaces;
+   (void)pPointerData;
+   PsSetShader(hDevice, hShader);
+}
+
+
+void APIENTRY
+VsSetShaderWithIfaces(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader,
+                      UINT NumClassInstances, const UINT *pIfaces,
+                      const D3D11DDIARG_POINTERDATA *pPointerData)
+{
+   (void)NumClassInstances;
+   (void)pIfaces;
+   (void)pPointerData;
+   VsSetShader(hDevice, hShader);
+}
+
+
+void APIENTRY
+GsSetShaderWithIfaces(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader,
+                      UINT NumClassInstances, const UINT *pIfaces,
+                      const D3D11DDIARG_POINTERDATA *pPointerData)
+{
+   (void)NumClassInstances;
+   (void)pIfaces;
+   (void)pPointerData;
+   GsSetShader(hDevice, hShader);
+}
+
+
+void APIENTRY
+HsSetShaderWithIfaces(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader,
+                      UINT NumClassInstances, const UINT *pIfaces,
+                      const D3D11DDIARG_POINTERDATA *pPointerData)
+{
+   (void)NumClassInstances;
+   (void)pIfaces;
+   (void)pPointerData;
+   HsSetShader(hDevice, hShader);
+}
+
+
+void APIENTRY
+DsSetShaderWithIfaces(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader,
+                      UINT NumClassInstances, const UINT *pIfaces,
+                      const D3D11DDIARG_POINTERDATA *pPointerData)
+{
+   (void)NumClassInstances;
+   (void)pIfaces;
+   (void)pPointerData;
+   DsSetShader(hDevice, hShader);
+}
+
+
+void APIENTRY
+CsSetShaderWithIfaces(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader,
+                      UINT NumClassInstances, const UINT *pIfaces,
+                      const D3D11DDIARG_POINTERDATA *pPointerData)
+{
+   (void)NumClassInstances;
+   (void)pIfaces;
+   (void)pPointerData;
+   CsSetShader(hDevice, hShader);
+}
+
+
+SIZE_T APIENTRY
+CalcPrivateUnorderedAccessViewSize(
+   D3D10DDI_HDEVICE hDevice,
+   const D3D11DDIARG_CREATEUNORDEREDACCESSVIEW *pCreateUnorderedAccessView)
+{
+   (void)hDevice;
+   (void)pCreateUnorderedAccessView;
+   return sizeof(UnorderedAccessView);
+}
+
+
+void APIENTRY
+CreateUnorderedAccessView(
+   D3D10DDI_HDEVICE hDevice,
+   const D3D11DDIARG_CREATEUNORDEREDACCESSVIEW *pCreateUAV,
+   D3D11DDI_HUNORDEREDACCESSVIEW hUnorderedAccessView,
+   D3D11DDI_HRTUNORDEREDACCESSVIEW hRTUnorderedAccessView)
+{
+   (void)hRTUnorderedAccessView;
+   Device *pDevice = CastDevice(hDevice);
+   struct pipe_context *pipe = pDevice->pipe;
+   UnorderedAccessView *pUAV = CastUnorderedAccessView(hUnorderedAccessView);
+   Resource *pRes = CastResource(pCreateUAV->hDrvResource);
+   struct pipe_resource *resource = pRes ? pRes->resource : NULL;
+
+   memset(pUAV, 0, sizeof(*pUAV));
+   if (!resource) {
+      SetError(hDevice, E_INVALIDARG);
+      return;
+   }
+
+   pUAV->Format = pCreateUAV->Format;
+   pUAV->ResourceDimension = pCreateUAV->ResourceDimension;
+
+   struct pipe_image_view img = {};
+   pipe_resource_reference(&img.resource, resource);
+   img.access = PIPE_IMAGE_ACCESS_READ_WRITE;
+   img.shader_access = PIPE_IMAGE_ACCESS_READ_WRITE;
+
+   if (pCreateUAV->ResourceDimension == D3D10DDIRESOURCE_BUFFER ||
+       pCreateUAV->ResourceDimension == D3D11DDIRESOURCE_BUFFEREX) {
+      const UINT flags = pCreateUAV->Buffer.Flags;
+      pUAV->FirstElement = pCreateUAV->Buffer.FirstElement;
+      pUAV->NumElements = pCreateUAV->Buffer.NumElements;
+      pUAV->Flags = flags;
+
+      if (pRes->MiscFlags & D3D11_DDI_RESOURCE_MISC_BUFFER_STRUCTURED) {
+         img.format = PIPE_FORMAT_R32_UINT;
+         img.u.buf.offset = pCreateUAV->Buffer.FirstElement * pRes->ByteStride;
+         img.u.buf.size = pCreateUAV->Buffer.NumElements * pRes->ByteStride;
+      } else if (flags & D3D11_BUFFER_UAV_FLAG_RAW) {
+         img.format = PIPE_FORMAT_R32_UINT;
+         img.u.buf.offset = pCreateUAV->Buffer.FirstElement * sizeof(uint32_t);
+         img.u.buf.size = pCreateUAV->Buffer.NumElements * sizeof(uint32_t);
+      } else {
+         img.format = FormatTranslateSupported(pipe->screen, pCreateUAV->Format,
+                                               false, PIPE_BUFFER, 0,
+                                               PIPE_BIND_SHADER_IMAGE);
+         if (img.format == PIPE_FORMAT_NONE)
+            img.format = FormatTranslate(pCreateUAV->Format, false);
+         if (img.format == PIPE_FORMAT_NONE) {
+            pipe_resource_reference(&img.resource, NULL);
+            SetError(hDevice, DXGI_DDI_ERR_UNSUPPORTED);
+            return;
+         }
+         const unsigned elem_bytes = util_format_get_blocksize(img.format);
+         img.u.buf.offset = pCreateUAV->Buffer.FirstElement * elem_bytes;
+         img.u.buf.size = pCreateUAV->Buffer.NumElements * elem_bytes;
+      }
+
+      if (flags & (D3D11_BUFFER_UAV_FLAG_APPEND | D3D11_BUFFER_UAV_FLAG_COUNTER)) {
+         static const uint32_t zero_count = 0;
+         pUAV->counter_buffer = pipe_buffer_create_with_data(
+            pipe,
+            PIPE_BIND_SHADER_IMAGE | PIPE_BIND_SHADER_BUFFER,
+            PIPE_USAGE_DEFAULT,
+            sizeof(uint32_t),
+            &zero_count);
+         if (!pUAV->counter_buffer) {
+            pipe_resource_reference(&img.resource, NULL);
+            SetError(hDevice, E_OUTOFMEMORY);
+            return;
+         }
+         pipe_resource_reference(&pUAV->counter_image.resource, pUAV->counter_buffer);
+         pUAV->counter_image.format = PIPE_FORMAT_R32_UINT;
+         pUAV->counter_image.access = PIPE_IMAGE_ACCESS_READ_WRITE;
+         pUAV->counter_image.shader_access = PIPE_IMAGE_ACCESS_READ_WRITE;
+         pUAV->counter_image.u.buf.offset = 0;
+         pUAV->counter_image.u.buf.size = sizeof(uint32_t);
+      }
+   } else {
+      img.format = FormatTranslateSupported(pipe->screen, pCreateUAV->Format,
+                                            false, resource->target,
+                                            resource->nr_samples,
+                                            PIPE_BIND_SHADER_IMAGE);
+      if (img.format == PIPE_FORMAT_NONE)
+         img.format = FormatTranslate(pCreateUAV->Format, false);
+      if (img.format == PIPE_FORMAT_NONE) {
+         pipe_resource_reference(&img.resource, NULL);
+         SetError(hDevice, DXGI_DDI_ERR_UNSUPPORTED);
+         return;
+      }
+
+      switch (pCreateUAV->ResourceDimension) {
+      case D3D10DDIRESOURCE_TEXTURE1D:
+         img.u.tex.level = pCreateUAV->Tex1D.MipSlice;
+         img.u.tex.first_layer = pCreateUAV->Tex1D.FirstArraySlice;
+         img.u.tex.last_layer = pCreateUAV->Tex1D.FirstArraySlice + pCreateUAV->Tex1D.ArraySize - 1;
+         break;
+      case D3D10DDIRESOURCE_TEXTURE2D:
+         img.u.tex.level = pCreateUAV->Tex2D.MipSlice;
+         img.u.tex.first_layer = pCreateUAV->Tex2D.FirstArraySlice;
+         img.u.tex.last_layer = pCreateUAV->Tex2D.FirstArraySlice + pCreateUAV->Tex2D.ArraySize - 1;
+         break;
+      case D3D10DDIRESOURCE_TEXTURE3D:
+         img.u.tex.level = pCreateUAV->Tex3D.MipSlice;
+         img.u.tex.first_layer = pCreateUAV->Tex3D.FirstW;
+         img.u.tex.last_layer = pCreateUAV->Tex3D.FirstW + pCreateUAV->Tex3D.WSize - 1;
+         break;
+      default:
+         pipe_resource_reference(&img.resource, NULL);
+         SetError(hDevice, DXGI_DDI_ERR_UNSUPPORTED);
+         return;
+      }
+   }
+
+   pUAV->image = img;
+}
+
+
+void APIENTRY
+DestroyUnorderedAccessView(
+   D3D10DDI_HDEVICE hDevice,
+   D3D11DDI_HUNORDEREDACCESSVIEW hUnorderedAccessView)
+{
+   Device *pDevice = CastDevice(hDevice);
+   UnorderedAccessView *pUAV = CastUnorderedAccessView(hUnorderedAccessView);
+   if (!pUAV)
+      return;
+
+   for (unsigned i = 0; i < 8; ++i) {
+      if (pDevice->ps_uavs[i] == pUAV) {
+         pDevice->ps_uavs[i] = NULL;
+         pDevice->ps_uavs_dirty = true;
+      }
+      if (pDevice->cs_uavs[i] == pUAV) {
+         pDevice->cs_uavs[i] = NULL;
+         pDevice->cs_uavs_dirty = true;
+      }
+   }
+
+   pipe_resource_reference(&pUAV->image.resource, NULL);
+   pipe_resource_reference(&pUAV->counter_image.resource, NULL);
+   pipe_resource_reference(&pUAV->counter_buffer, NULL);
+}
+
+
+static void
+pack_uav_uint_bits(enum pipe_format format, const UINT Values[4], uint32_t out[4])
+{
+   memset(out, 0, sizeof(uint32_t) * 4);
+   switch (format) {
+   case PIPE_FORMAT_B8G8R8A8_UNORM:
+   case PIPE_FORMAT_B8G8R8A8_SRGB:
+   case PIPE_FORMAT_B8G8R8X8_UNORM:
+      out[0] = ((Values[2] & 0xffu) << 0) |
+               ((Values[1] & 0xffu) << 8) |
+               ((Values[0] & 0xffu) << 16) |
+               ((Values[3] & 0xffu) << 24);
+      return;
+   case PIPE_FORMAT_R10G10B10A2_UNORM:
+   case PIPE_FORMAT_R10G10B10A2_UINT:
+      out[0] = ((Values[0] & 0x3ffu) << 0) |
+               ((Values[1] & 0x3ffu) << 10) |
+               ((Values[2] & 0x3ffu) << 20) |
+               ((Values[3] & 0x3u) << 30);
+      return;
+   case PIPE_FORMAT_R11G11B10_FLOAT:
+      out[0] = ((Values[0] & 0x7ffu) << 0) |
+               ((Values[1] & 0x7ffu) << 11) |
+               ((Values[2] & 0x3ffu) << 22);
+      return;
+   default:
+      break;
+   }
+
+   const struct util_format_description *desc = util_format_description(format);
+   const unsigned nr_ch = desc ? desc->nr_channels : 1u;
+   const unsigned ch_bits = (desc && desc->channel[0].size) ? desc->channel[0].size : 32u;
+   if (ch_bits == 8u) {
+      uint8_t *dst = reinterpret_cast<uint8_t *>(out);
+      for (unsigned c = 0; c < nr_ch && c < 4u; ++c)
+         dst[c] = (uint8_t)(Values[c] & 0xffu);
+   } else if (ch_bits == 16u) {
+      uint16_t *dst = reinterpret_cast<uint16_t *>(out);
+      for (unsigned c = 0; c < nr_ch && c < 4u; ++c)
+         dst[c] = (uint16_t)(Values[c] & 0xffffu);
+   } else {
+      for (unsigned c = 0; c < nr_ch && c < 4u; ++c)
+         out[c] = Values[c];
+   }
+}
+
+
+static void
+clear_uav_packed(Device *pDevice, UnorderedAccessView *pUAV, const void *packed, unsigned elem_size)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   struct pipe_resource *res = pUAV->image.resource;
+   if (!res)
+      return;
+
+   if (res->target == PIPE_BUFFER) {
+      if (pipe->clear_buffer) {
+         pipe->clear_buffer(pipe, res,
+                            pUAV->image.u.buf.offset,
+                            pUAV->image.u.buf.size,
+                            packed, elem_size);
+      }
+   } else if (pipe->clear_texture) {
+      const unsigned level = pUAV->image.u.tex.level;
+      struct pipe_box box = {};
+      box.x = 0;
+      box.y = 0;
+      box.z = pUAV->image.u.tex.first_layer;
+      box.width = u_minify(res->width0, level);
+      box.height = u_minify(res->height0, level);
+      box.depth = pUAV->image.u.tex.last_layer - pUAV->image.u.tex.first_layer + 1;
+      pipe->clear_texture(pipe, res, level, &box, packed);
+   }
+}
+
+
+void APIENTRY
+ClearUnorderedAccessViewUint(
+   D3D10DDI_HDEVICE hDevice,
+   D3D11DDI_HUNORDEREDACCESSVIEW hUnorderedAccessView,
+   const UINT Values[4])
+{
+   Device *pDevice = CastDevice(hDevice);
+   UnorderedAccessView *pUAV = CastUnorderedAccessView(hUnorderedAccessView);
+   if (!pUAV || !pUAV->image.resource || !Values)
+      return;
+
+   uint32_t packed[4];
+   pack_uav_uint_bits(pUAV->image.format, Values, packed);
+   const unsigned elem_size = MAX2(util_format_get_blocksize(pUAV->image.format), 1u);
+   clear_uav_packed(pDevice, pUAV, packed, elem_size);
+}
+
+
+void APIENTRY
+ClearUnorderedAccessViewFloat(
+   D3D10DDI_HDEVICE hDevice,
+   D3D11DDI_HUNORDEREDACCESSVIEW hUnorderedAccessView,
+   const FLOAT Values[4])
+{
+   Device *pDevice = CastDevice(hDevice);
+   UnorderedAccessView *pUAV = CastUnorderedAccessView(hUnorderedAccessView);
+   if (!pUAV || !pUAV->image.resource || !Values)
+      return;
+
+   union pipe_color_union color = {};
+   color.f[0] = Values[0];
+   color.f[1] = Values[1];
+   color.f[2] = Values[2];
+   color.f[3] = Values[3];
+
+   union util_color packed = {};
+   util_pack_color_union(pUAV->image.format, &packed, &color);
+   const unsigned elem_size = MAX2(util_format_get_blocksize(pUAV->image.format), 1u);
+   clear_uav_packed(pDevice, pUAV, &packed, elem_size);
+}
+
+
+static void
+update_uav_slots(Device *pDevice,
+                 UnorderedAccessView *slots[8],
+                 bool *dirty_flag,
+                 UINT StartSlot,
+                 UINT NumViews,
+                 const D3D11DDI_HUNORDEREDACCESSVIEW *phUnorderedAccessView,
+                 const UINT *pUAVInitialCounts)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   for (UINT i = 0; i < NumViews && (StartSlot + i) < 8u; ++i) {
+      UnorderedAccessView *uav = phUnorderedAccessView
+         ? CastUnorderedAccessView(phUnorderedAccessView[i]) : NULL;
+      slots[StartSlot + i] = uav;
+      if (uav && uav->counter_buffer && pUAVInitialCounts && pUAVInitialCounts[i] != ~0u) {
+         const uint32_t init_val = pUAVInitialCounts[i];
+         pipe_buffer_write(pipe, uav->counter_buffer, 0, sizeof(init_val), &init_val);
+      }
+   }
+   *dirty_flag = true;
+}
+
+
+void
+SetPsUnorderedAccessViews(
+   Device *pDevice,
+   UINT StartSlot,
+   UINT NumViews,
+   const D3D11DDI_HUNORDEREDACCESSVIEW *phUnorderedAccessView,
+   const UINT *pUAVInitialCounts)
+{
+   update_uav_slots(pDevice, pDevice->ps_uavs, &pDevice->ps_uavs_dirty,
+                    StartSlot, NumViews, phUnorderedAccessView, pUAVInitialCounts);
+}
+
+
+void APIENTRY
+CsSetUnorderedAccessViews(
+   D3D10DDI_HDEVICE hDevice,
+   UINT StartSlot,
+   UINT NumViews,
+   const D3D11DDI_HUNORDEREDACCESSVIEW *phUnorderedAccessView,
+   const UINT *pUAVInitialCounts)
+{
+   Device *pDevice = CastDevice(hDevice);
+   update_uav_slots(pDevice, pDevice->cs_uavs, &pDevice->cs_uavs_dirty,
+                    StartSlot, NumViews, phUnorderedAccessView, pUAVInitialCounts);
+}
+
+
+void
+ResolveStageUnorderedAccessViews(Device *pDevice, mesa_shader_stage stage)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   if (!pipe->set_shader_images)
+      return;
+
+   bool *dirty = (stage == MESA_SHADER_COMPUTE) ? &pDevice->cs_uavs_dirty : &pDevice->ps_uavs_dirty;
+   if (!*dirty)
+      return;
+
+   UnorderedAccessView **slots = (stage == MESA_SHADER_COMPUTE) ? pDevice->cs_uavs : pDevice->ps_uavs;
+   struct pipe_image_view images[16];
+   memset(images, 0, sizeof(images));
+
+   for (unsigned i = 0; i < 8u; ++i) {
+      if (slots[i] && slots[i]->image.resource) {
+         images[i] = slots[i]->image;
+         if (slots[i]->counter_buffer)
+            images[8u + i] = slots[i]->counter_image;
+      }
+   }
+
+   const unsigned max_imgs = MIN2(pipe->screen->shader_caps[stage].max_shader_images, 16u);
+   if (max_imgs)
+      pipe->set_shader_images(pipe, stage, 0, max_imgs, 0, images);
+   *dirty = false;
+}
+
+
+void APIENTRY
+CopyStructureCount(
+   D3D10DDI_HDEVICE hDevice,
+   D3D10DDI_HRESOURCE hDstBuffer,
+   UINT DstAlignedByteOffset,
+   D3D11DDI_HUNORDEREDACCESSVIEW hSrcView)
+{
+   Device *pDevice = CastDevice(hDevice);
+   struct pipe_context *pipe = pDevice->pipe;
+   struct pipe_resource *dst = CastPipeResource(hDstBuffer);
+   UnorderedAccessView *uav = CastUnorderedAccessView(hSrcView);
+   if (!dst || !uav || !uav->counter_buffer)
+      return;
+
+   struct pipe_box box = {};
+   box.x = 0;
+   box.y = 0;
+   box.z = 0;
+   box.width = sizeof(uint32_t);
+   box.height = 1;
+   box.depth = 1;
+   pipe->resource_copy_region(pipe, dst, 0, DstAlignedByteOffset, 0, 0,
+                              uav->counter_buffer, 0, &box);
 }

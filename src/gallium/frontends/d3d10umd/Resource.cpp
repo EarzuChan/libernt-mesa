@@ -140,6 +140,9 @@ translate_resource_flags(UINT flags)
    if (flags & D3D10_DDI_BIND_PRESENT)
       bind |= PIPE_BIND_DISPLAY_TARGET;
 
+   if (flags & D3D11_DDI_BIND_UNORDERED_ACCESS)
+      bind |= PIPE_BIND_SHADER_IMAGE | PIPE_BIND_SHADER_BUFFER;
+
    return bind;
 }
 
@@ -151,6 +154,7 @@ translate_texture_target( D3D10DDIRESOURCE_TYPE ResourceDimension,
    assert(ArraySize >= 1);
    switch(ResourceDimension) {
    case D3D10DDIRESOURCE_BUFFER:
+   case D3D11DDIRESOURCE_BUFFEREX:
       assert(ArraySize == 1);
       return PIPE_BUFFER;
    case D3D10DDIRESOURCE_TEXTURE1D:
@@ -313,6 +317,7 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
 
    pResource->Format = pCreateResource->Format;
    pResource->MipLevels = pCreateResource->MipLevels;
+   pResource->MiscFlags = pCreateResource->MiscFlags;
 
    D3D10GalliumResourceDesc desc;
 
@@ -352,6 +357,8 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
    templat.bind       = translate_resource_flags(pCreateResource->BindFlags);
    if (pCreateResource->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED)
       templat.bind |= PIPE_BIND_SHARED;
+   if (pCreateResource->MiscFlags & D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS)
+      templat.bind |= PIPE_BIND_COMMAND_ARGS_BUFFER;
    if (desc.Primary)
       templat.bind |= PIPE_BIND_SCANOUT;
    templat.usage      = translate_resource_usage(pCreateResource->Usage);

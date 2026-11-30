@@ -49,4 +49,25 @@ void APIENTRY DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice, UINT IndexCountPerI
 
 void APIENTRY DrawAuto(D3D10DDI_HDEVICE hDevice);
 
+void APIENTRY DrawInstancedIndirect(
+   D3D10DDI_HDEVICE hDevice,
+   D3D10DDI_HRESOURCE hBufferForArgs,
+   UINT AlignedByteOffsetForArgs);
+
+void APIENTRY DrawIndexedInstancedIndirect(
+   D3D10DDI_HDEVICE hDevice,
+   D3D10DDI_HRESOURCE hBufferForArgs,
+   UINT AlignedByteOffsetForArgs);
+
+void APIENTRY Dispatch(
+   D3D10DDI_HDEVICE hDevice,
+   UINT ThreadGroupCountX,
+   UINT ThreadGroupCountY,
+   UINT ThreadGroupCountZ);
+
+void APIENTRY DispatchIndirect(
+   D3D10DDI_HDEVICE hDevice,
+   D3D10DDI_HRESOURCE hBufferForArgs,
+   UINT AlignedByteOffsetForArgs);
+
 #endif

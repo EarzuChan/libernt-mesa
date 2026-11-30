@@ -40,6 +40,9 @@
 
 #include "util/format/u_format.h"
 
+EXTERN_C void
+d3d10_finish_present(struct pipe_context *pipe);
+
 EXTERN_C bool
 d3d10_rotate_resource_identities(struct pipe_context *pipe,
                                  struct pipe_resource *const *resources,
@@ -68,6 +71,7 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
    Resource *pSrcResource = CastResource(pPresentData->hSurfaceToPresent);
 
    device->pipe->flush(device->pipe, NULL, 0);
+   d3d10_finish_present(device->pipe);
 
    if (device->pDXGIBaseCallbacks &&
        device->pDXGIBaseCallbacks->pfnPresentCb &&
@@ -207,9 +211,10 @@ _RotateResourceIdentities( DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *RotateResour
        RotateResourceIdentities->Resources > 16)
       return E_INVALIDARG;
 
-   struct pipe_context *pipe = CastPipeDevice(RotateResourceIdentities->hDevice);
-   if (!pipe)
+   Device *device = CastDevice(RotateResourceIdentities->hDevice);
+   if (!device || !device->pipe)
       return E_INVALIDARG;
+   struct pipe_context *pipe = device->pipe;
 
    Resource *resources[16];
    struct pipe_resource *pipe_resources[16];
@@ -241,9 +246,17 @@ _RotateResourceIdentities( DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *RotateResour
    /* Windows requires X,Y,Z to become Y,Z,X while the RT handles remain
     * fixed.  The target rotates the hardware backing in place so existing
     * Gallium views continue to name their original resource objects. */
-   if (!d3d10_rotate_resource_identities(pipe, pipe_resources,
-                                         runtime_resources,
-                                         RotateResourceIdentities->Resources))
+   struct pipe_framebuffer_state empty_fb = {};
+   if (device->fb.nr_cbufs || device->fb.zsbuf.texture)
+      pipe->set_framebuffer_state(pipe, &empty_fb);
+   bool rotated = d3d10_rotate_resource_identities(pipe, pipe_resources,
+                                                   runtime_resources,
+                                                   RotateResourceIdentities->Resources);
+   if (device->fb.nr_cbufs || device->fb.zsbuf.texture)
+      pipe->set_framebuffer_state(pipe, &device->fb);
+   for (unsigned stage = 0; stage < MESA_SHADER_STAGES; ++stage)
+      device->sampler_views_dirty[stage] = true;
+   if (!rotated)
       return DXGI_ERROR_UNSUPPORTED;
 
    D3DKMT_HANDLE first_allocation = resources[0]->allocation;

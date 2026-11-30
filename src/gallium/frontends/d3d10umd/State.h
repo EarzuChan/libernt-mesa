@@ -53,10 +53,21 @@ CastAdapter(D3D10DDI_HADAPTER hAdapter)
    return static_cast<Adapter *>(hAdapter.pDrvPrivate);
 }
 
+struct nir_shader;
+struct UnorderedAccessView;
+
 struct Shader
 {
    void *handle;
    uint type;
+   bool is_nir;
+   struct nir_shader *nir_template;
+   void *ds_variants[4][4];
+   unsigned tess_output_prim;
+   unsigned tess_partitioning;
+   unsigned cs_block_size[3];
+   uint8_t vs_input_driver_loc[PIPE_MAX_ATTRIBS];
+   unsigned num_vs_inputs;
    struct pipe_shader_state state;
    unsigned output_mapping[PIPE_MAX_SHADER_OUTPUTS];
    bool output_resolved;
@@ -88,7 +99,7 @@ struct Device
    unsigned index_size;
    unsigned ib_offset;
    void *samplers[MESA_SHADER_STAGES][PIPE_MAX_SAMPLERS];
-   struct pipe_sampler_view *sampler_views[MESA_SHADER_STAGES][PIPE_MAX_SHADER_SAMPLER_VIEWS];
+   struct pipe_sampler_view *sampler_views[MESA_SHADER_STAGES][D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
 
    void *empty_fs;
    void *empty_vs;
@@ -103,14 +114,23 @@ struct Device
    void *default_sampler_state;
 
    enum mesa_prim primitive;
+   unsigned patch_vertices;
 
    struct pipe_stream_output_target *so_targets[PIPE_MAX_SO_BUFFERS];
    struct pipe_stream_output_target *draw_so_target;
    Shader *bound_empty_gs;
    Shader *bound_vs;
+   Shader *bound_hs;
+   Shader *bound_ds;
    Shader *bound_gs;
    Shader *bound_ps;
+   Shader *bound_cs;
+   void *bound_ds_handle;
    bool sampler_views_dirty[MESA_SHADER_STAGES];
+   UnorderedAccessView *ps_uavs[8];
+   UnorderedAccessView *cs_uavs[8];
+   bool ps_uavs_dirty;
+   bool cs_uavs_dirty;
    Shader *so_variant_vs;
    Shader *so_variant_gs;
    void *so_variant_handle;
@@ -192,6 +212,8 @@ struct Resource
    DXGI_FORMAT Format;
    UINT MipLevels;
    UINT NumSubResources;
+   UINT ByteStride;
+   UINT MiscFlags;
    bool buffer;
    D3DKMT_HANDLE allocation;
    HANDLE runtime_resource;
@@ -373,6 +395,10 @@ struct ElementLayout
 {
    struct cso_velems_state state;
    uint32_t constant_mask;
+   uint8_t input_registers[PIPE_MAX_ATTRIBS];
+   Shader *cached_nir_vs;
+   struct cso_velems_state nir_velems;
+   uint32_t nir_constant_mask;
 };
 
 
@@ -421,6 +447,26 @@ CastPipeShaderResourceView(D3D10DDI_HSHADERRESOURCEVIEW hShaderResourceView)
 {
    ShaderResourceView *pSRView = CastShaderResourceView(hShaderResourceView);
    return pSRView ? pSRView->handle : NULL;
+}
+
+
+struct UnorderedAccessView
+{
+   struct pipe_image_view image;
+   struct pipe_image_view counter_image;
+   struct pipe_resource *counter_buffer;
+   DXGI_FORMAT Format;
+   D3D10DDIRESOURCE_TYPE ResourceDimension;
+   UINT FirstElement;
+   UINT NumElements;
+   UINT Flags;
+};
+
+
+static inline UnorderedAccessView *
+CastUnorderedAccessView(D3D11DDI_HUNORDEREDACCESSVIEW hUAV)
+{
+   return static_cast<UnorderedAccessView *>(hUAV.pDrvPrivate);
 }
 
 

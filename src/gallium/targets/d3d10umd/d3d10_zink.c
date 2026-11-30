@@ -44,6 +44,9 @@ d3d10_open_resource(struct pipe_screen *screen,
 void *
 d3d10_get_present_context(struct pipe_screen *screen);
 
+void
+d3d10_finish_present(struct pipe_context *pipe);
+
 bool
 d3d10_rotate_resource_identities(struct pipe_context *pipe,
                                  struct pipe_resource *const *resources,
@@ -76,6 +79,12 @@ d3d10_get_present_context(struct pipe_screen *screen)
 {
    (void)screen;
    return NULL;
+}
+
+void
+d3d10_finish_present(struct pipe_context *pipe)
+{
+   (void)pipe;
 }
 
 bool

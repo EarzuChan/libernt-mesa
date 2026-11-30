@@ -93,6 +93,15 @@ IaSetTopology(D3D10DDI_HDEVICE hDevice,                        // IN
       primitive = MESA_PRIM_TRIANGLE_STRIP_ADJACENCY;
       break;
    default:
+      if (PrimitiveTopology >= D3D11_DDI_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST &&
+          PrimitiveTopology <= D3D11_DDI_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST) {
+         primitive = MESA_PRIM_PATCHES;
+         pDevice->patch_vertices =
+            (unsigned)(PrimitiveTopology - D3D11_DDI_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST) + 1u;
+         if (pDevice->pipe->set_patch_vertices)
+            pDevice->pipe->set_patch_vertices(pDevice->pipe, (uint8_t)pDevice->patch_vertices);
+         break;
+      }
       assert(0);
       primitive = MESA_PRIM_COUNT;
       break;
@@ -299,6 +308,7 @@ CreateElementLayout(
       struct pipe_vertex_element *ve =
             &pElementLayout->state.velems[compact_index];
 
+      pElementLayout->input_registers[compact_index] = (uint8_t)pVertexElement->InputRegister;
       ve->src_offset          = pVertexElement->AlignedByteOffset;
       ve->vertex_buffer_index = pVertexElement->InputSlot;
       ve->src_format          = FormatTranslate(pVertexElement->Format, false);

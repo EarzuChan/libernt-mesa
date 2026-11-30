@@ -170,4 +170,127 @@ void APIENTRY DestroyShaderResourceView(D3D10DDI_HDEVICE hDevice,
 void APIENTRY GenMips(D3D10DDI_HDEVICE hDevice,
              D3D10DDI_HSHADERRESOURCEVIEW hShaderResourceView);
 
+SIZE_T APIENTRY CalcPrivateTessellationShaderSize(
+   D3D10DDI_HDEVICE hDevice,
+   const UINT *pShaderCode,
+   const D3D11DDIARG_TESSELLATION_IO_SIGNATURES *pSignatures);
+
+void APIENTRY CreateHullShader(
+   D3D10DDI_HDEVICE hDevice,
+   const UINT *pShaderCode,
+   D3D10DDI_HSHADER hShader,
+   D3D10DDI_HRTSHADER hRTShader,
+   const D3D11DDIARG_TESSELLATION_IO_SIGNATURES *pSignatures);
+
+void APIENTRY CreateDomainShader(
+   D3D10DDI_HDEVICE hDevice,
+   const UINT *pShaderCode,
+   D3D10DDI_HSHADER hShader,
+   D3D10DDI_HRTSHADER hRTShader,
+   const D3D11DDIARG_TESSELLATION_IO_SIGNATURES *pSignatures);
+
+void APIENTRY HsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader);
+void APIENTRY HsSetShaderResources(
+   D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumViews,
+   const D3D10DDI_HSHADERRESOURCEVIEW *phShaderResourceViews);
+void APIENTRY HsSetSamplers(
+   D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumSamplers,
+   const D3D10DDI_HSAMPLER *phSamplers);
+void APIENTRY HsSetConstantBuffers(
+   D3D10DDI_HDEVICE hDevice, UINT StartBuffer, UINT NumBuffers,
+   const D3D10DDI_HRESOURCE *phBuffers);
+
+void APIENTRY DsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader);
+void APIENTRY DsSetShaderResources(
+   D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumViews,
+   const D3D10DDI_HSHADERRESOURCEVIEW *phShaderResourceViews);
+void APIENTRY DsSetSamplers(
+   D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumSamplers,
+   const D3D10DDI_HSAMPLER *phSamplers);
+void APIENTRY DsSetConstantBuffers(
+   D3D10DDI_HDEVICE hDevice, UINT StartBuffer, UINT NumBuffers,
+   const D3D10DDI_HRESOURCE *phBuffers);
+
+void APIENTRY CreateComputeShader(
+   D3D10DDI_HDEVICE hDevice,
+   const UINT *pShaderCode,
+   D3D10DDI_HSHADER hShader,
+   D3D10DDI_HRTSHADER hRTShader);
+
+void APIENTRY CsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader);
+void APIENTRY CsSetShaderResources(
+   D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumViews,
+   const D3D10DDI_HSHADERRESOURCEVIEW *phShaderResourceViews);
+void APIENTRY CsSetSamplers(
+   D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumSamplers,
+   const D3D10DDI_HSAMPLER *phSamplers);
+void APIENTRY CsSetConstantBuffers(
+   D3D10DDI_HDEVICE hDevice, UINT StartBuffer, UINT NumBuffers,
+   const D3D10DDI_HRESOURCE *phBuffers);
+
+void APIENTRY PsSetShaderWithIfaces(
+   D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader,
+   UINT NumClassInstances, const UINT *pIfaces,
+   const D3D11DDIARG_POINTERDATA *pPointerData);
+void APIENTRY VsSetShaderWithIfaces(
+   D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader,
+   UINT NumClassInstances, const UINT *pIfaces,
+   const D3D11DDIARG_POINTERDATA *pPointerData);
+void APIENTRY GsSetShaderWithIfaces(
+   D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader,
+   UINT NumClassInstances, const UINT *pIfaces,
+   const D3D11DDIARG_POINTERDATA *pPointerData);
+void APIENTRY HsSetShaderWithIfaces(
+   D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader,
+   UINT NumClassInstances, const UINT *pIfaces,
+   const D3D11DDIARG_POINTERDATA *pPointerData);
+void APIENTRY DsSetShaderWithIfaces(
+   D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader,
+   UINT NumClassInstances, const UINT *pIfaces,
+   const D3D11DDIARG_POINTERDATA *pPointerData);
+void APIENTRY CsSetShaderWithIfaces(
+   D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader,
+   UINT NumClassInstances, const UINT *pIfaces,
+   const D3D11DDIARG_POINTERDATA *pPointerData);
+
+SIZE_T APIENTRY CalcPrivateUnorderedAccessViewSize(
+   D3D10DDI_HDEVICE hDevice,
+   const D3D11DDIARG_CREATEUNORDEREDACCESSVIEW *pCreateUnorderedAccessView);
+void APIENTRY CreateUnorderedAccessView(
+   D3D10DDI_HDEVICE hDevice,
+   const D3D11DDIARG_CREATEUNORDEREDACCESSVIEW *pCreateUnorderedAccessView,
+   D3D11DDI_HUNORDEREDACCESSVIEW hUnorderedAccessView,
+   D3D11DDI_HRTUNORDEREDACCESSVIEW hRTUnorderedAccessView);
+void APIENTRY DestroyUnorderedAccessView(
+   D3D10DDI_HDEVICE hDevice,
+   D3D11DDI_HUNORDEREDACCESSVIEW hUnorderedAccessView);
+void APIENTRY ClearUnorderedAccessViewUint(
+   D3D10DDI_HDEVICE hDevice,
+   D3D11DDI_HUNORDEREDACCESSVIEW hUnorderedAccessView,
+   const UINT Values[4]);
+void APIENTRY ClearUnorderedAccessViewFloat(
+   D3D10DDI_HDEVICE hDevice,
+   D3D11DDI_HUNORDEREDACCESSVIEW hUnorderedAccessView,
+   const FLOAT Values[4]);
+void APIENTRY CsSetUnorderedAccessViews(
+   D3D10DDI_HDEVICE hDevice,
+   UINT StartSlot,
+   UINT NumViews,
+   const D3D11DDI_HUNORDEREDACCESSVIEW *phUnorderedAccessView,
+   const UINT *pUAVInitialCounts);
+void APIENTRY CopyStructureCount(
+   D3D10DDI_HDEVICE hDevice,
+   D3D10DDI_HRESOURCE hDstBuffer,
+   UINT DstAlignedByteOffset,
+   D3D11DDI_HUNORDEREDACCESSVIEW hSrcView);
+
+void SetPsUnorderedAccessViews(
+   Device *pDevice,
+   UINT StartSlot,
+   UINT NumViews,
+   const D3D11DDI_HUNORDEREDACCESSVIEW *phUnorderedAccessView,
+   const UINT *pUAVInitialCounts);
+void ResolveStageUnorderedAccessViews(Device *pDevice, mesa_shader_stage stage);
+void ResolveDomainShaderVariant(Device *pDevice);
+
 #endif   /* SHADER_H */

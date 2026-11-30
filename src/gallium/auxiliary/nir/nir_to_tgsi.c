@@ -1016,14 +1016,20 @@ ntt_setup_uniforms(struct ntt_compile *c)
                     glsl_type_get_texture_count(var->type);
 
          const struct glsl_type *stype = glsl_without_array(var->type);
-         enum tgsi_texture_type target = tgsi_texture_type_from_sampler_dim(glsl_get_sampler_dim(stype),
-                                                                            glsl_sampler_type_is_array(stype),
-                                                                            glsl_sampler_type_is_shadow(stype));
-         enum tgsi_return_type ret_type = tgsi_return_type_from_base_type(glsl_get_sampler_result_type(stype));
-         for (int i = 0; i < size; i++) {
-            ureg_DECL_sampler_view(c->ureg, var->data.binding + i,
-               target, ret_type, ret_type, ret_type, ret_type);
-            ureg_DECL_sampler(c->ureg, var->data.binding + i);
+         if (glsl_type_is_bare_sampler(stype)) {
+            for (int i = 0; i < size; i++)
+               ureg_DECL_sampler(c->ureg, var->data.binding + i);
+         } else {
+            enum tgsi_texture_type target = tgsi_texture_type_from_sampler_dim(glsl_get_sampler_dim(stype),
+                                                                               glsl_sampler_type_is_array(stype),
+                                                                               glsl_sampler_type_is_shadow(stype));
+            enum tgsi_return_type ret_type = tgsi_return_type_from_base_type(glsl_get_sampler_result_type(stype));
+            for (int i = 0; i < size; i++) {
+               ureg_DECL_sampler_view(c->ureg, var->data.binding + i,
+                  target, ret_type, ret_type, ret_type, ret_type);
+               if (!glsl_type_is_texture(stype))
+                  ureg_DECL_sampler(c->ureg, var->data.binding + i);
+            }
          }
       } else if (glsl_contains_atomic(var->type)) {
          uint32_t offset = var->data.offset / 4;

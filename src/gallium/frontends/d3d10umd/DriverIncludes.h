@@ -52,6 +52,7 @@
  * to duplicate symbols. Include d3d10_1.h to avoid the issue.
  */
 #include <d3d10_1.h>
+#include <d3d11.h>
 
 #include <d3d10umddi.h>
 
