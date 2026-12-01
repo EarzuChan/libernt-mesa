@@ -33,7 +33,9 @@ function(mesa_vulkan_target_defaults target)
         "${PROJECT_BINARY_DIR}/src/vulkan/runtime/bvh"
         "${PROJECT_SOURCE_DIR}/src/vulkan/runtime/bvh"
         "${PROJECT_BINARY_DIR}/src/gallium/frontends/lavapipe"
-        "${PROJECT_SOURCE_DIR}/src/gallium/frontends/lavapipe")
+        "${PROJECT_SOURCE_DIR}/src/gallium/frontends/lavapipe"
+        "${PROJECT_SOURCE_DIR}/include/winddk"
+        "${MESA_LIBERNT_INCLUDE_DIR}")
     target_include_directories(${target} SYSTEM PRIVATE
         "${MESA_LLVM_ROOT}/include"
         "${MESA_DIRECTX_HEADERS_ROOT}/include")

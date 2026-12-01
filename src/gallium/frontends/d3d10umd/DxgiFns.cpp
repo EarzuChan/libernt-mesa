@@ -70,7 +70,6 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
    struct Device *device = CastDevice(pPresentData->hDevice);
    Resource *pSrcResource = CastResource(pPresentData->hSurfaceToPresent);
 
-   device->pipe->flush(device->pipe, NULL, 0);
    d3d10_finish_present(device->pipe);
 
    if (device->pDXGIBaseCallbacks &&

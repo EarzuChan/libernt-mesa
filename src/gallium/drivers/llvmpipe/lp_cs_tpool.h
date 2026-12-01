@@ -48,7 +48,9 @@ struct lp_cs_tpool {
 
    thrd_t threads[LP_MAX_THREADS];
    unsigned num_threads;
+   unsigned max_threads;
    struct list_head workqueue;
+   bool started;
    bool shutdown;
 };
 

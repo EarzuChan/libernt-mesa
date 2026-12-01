@@ -42,6 +42,15 @@
 
 #include <dcomp.h>
 
+#ifdef __REACTOS__
+extern "C" {
+#include "winddk_compat.h"
+#include <d3dkmthk.h>
+#include <dwmframe.h>
+#include <drivers/directx/softgpu_2d_shared.h>
+}
+#endif
+
 #if defined(__GNUC__)
 #pragma GCC diagnostic ignored "-Wint-to-pointer-cast"      // warning: cast to pointer from integer of different size
 #endif
@@ -80,6 +89,15 @@ struct wsi_win32_image {
       int bmp_row_pitch;
       void *ppvBits;
    } sw;
+#ifdef __REACTOS__
+   struct {
+      D3DKMT_HANDLE resource;
+      D3DKMT_HANDLE allocation;
+      HANDLE shared_handle;
+      HANDLE release_event;
+      void *mapped;
+   } kmt;
+#endif
 };
 
 struct wsi_win32_surface {
@@ -109,8 +127,186 @@ struct wsi_win32_swapchain {
    VkExtent2D                 extent;
    HWND wnd;
    HDC chain_dc;
+#ifdef __REACTOS__
+   bool use_kmt_flip;
+   bool alpha_premultiplied;
+#endif
    struct wsi_win32_image     images[0];
 };
+
+#ifdef __REACTOS__
+typedef HRESULT (WINAPI *PFN_DWMP_DX_PUBLISH_WINDOW_SURFACE)(
+   HWND Window, LUID AdapterLuid, HANDLE SharedSurface,
+   UINT Width, UINT Height, HANDLE ReleaseEvent, DWORD Flags);
+
+struct wsi_vk_kmt_state {
+   D3DKMT_HANDLE adapter;
+   D3DKMT_HANDLE device;
+   LUID luid;
+   PFN_DWMP_DX_PUBLISH_WINDOW_SURFACE publish_fn;
+   bool ready;
+};
+
+static once_flag g_wsi_vk_kmt_once = ONCE_FLAG_INIT;
+static struct wsi_vk_kmt_state g_wsi_vk_kmt;
+
+static void
+wsi_vk_kmt_init_once(void)
+{
+   HMODULE dwm_mod = LoadLibraryW(L"dwmapi.dll");
+   if (!dwm_mod)
+      return;
+
+   PFN_DWMP_DX_PUBLISH_WINDOW_SURFACE pub =
+      (PFN_DWMP_DX_PUBLISH_WINDOW_SURFACE)GetProcAddress(dwm_mod, "DwmpDxPublishWindowSurface");
+   if (!pub)
+      return;
+
+   D3DKMT_ENUMADAPTERS2 enum_adapters = {};
+   D3DKMT_ADAPTERINFO infos[16] = {};
+   enum_adapters.NumAdapters = ARRAY_SIZE(infos);
+   enum_adapters.pAdapters = infos;
+   if (D3DKMTEnumAdapters2(&enum_adapters) < 0 || enum_adapters.NumAdapters == 0)
+      return;
+
+   D3DKMT_ADAPTERINFO chosen = {};
+   bool found = false;
+   for (ULONG i = 0; i < enum_adapters.NumAdapters && i < ARRAY_SIZE(infos); ++i) {
+      D3DKMT_ADAPTERTYPE adapter_type = {};
+      D3DKMT_QUERYADAPTERINFO query = {};
+      query.hAdapter = infos[i].hAdapter;
+      query.Type = KMTQAITYPE_ADAPTERTYPE;
+      query.pPrivateDriverData = &adapter_type;
+      query.PrivateDriverDataSize = sizeof(adapter_type);
+      if (!found &&
+          D3DKMTQueryAdapterInfo(&query) >= 0 &&
+          adapter_type.SoftwareDevice &&
+          adapter_type.DisplaySupported) {
+         chosen = infos[i];
+         found = true;
+      } else {
+         D3DKMT_CLOSEADAPTER close_arg = { infos[i].hAdapter };
+         (void)D3DKMTCloseAdapter(&close_arg);
+      }
+   }
+
+   if (!found || !chosen.hAdapter)
+      return;
+
+   D3DKMT_CREATEDEVICE create_dev = {};
+   create_dev.hAdapter = chosen.hAdapter;
+   if (D3DKMTCreateDevice(&create_dev) < 0 || !create_dev.hDevice) {
+      D3DKMT_CLOSEADAPTER close_arg = { chosen.hAdapter };
+      (void)D3DKMTCloseAdapter(&close_arg);
+      return;
+   }
+
+   g_wsi_vk_kmt.adapter = chosen.hAdapter;
+   g_wsi_vk_kmt.device = create_dev.hDevice;
+   g_wsi_vk_kmt.luid = chosen.AdapterLuid;
+   g_wsi_vk_kmt.publish_fn = pub;
+   g_wsi_vk_kmt.ready = true;
+}
+
+static bool
+wsi_vk_kmt_ready(void)
+{
+   call_once(&g_wsi_vk_kmt_once, wsi_vk_kmt_init_once);
+   return g_wsi_vk_kmt.ready;
+}
+
+static uint8_t *
+wsi_win32_alloc_image_shm(struct wsi_image *imagew, unsigned size)
+{
+   struct wsi_win32_image *image = container_of(imagew, struct wsi_win32_image, base);
+   struct wsi_win32_swapchain *chain = image->chain;
+   if (!chain || !wsi_vk_kmt_ready() || !chain->extent.width || !chain->extent.height)
+      return NULL;
+
+   const struct wsi_device *wsi = chain->base.wsi;
+   VkSubresourceLayout layout = {};
+   VkImageSubresource subres = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
+   wsi->GetImageSubresourceLayout(chain->base.device, imagew->image, &subres, &layout);
+
+   const uint32_t stride = layout.rowPitch ? (uint32_t)layout.rowPitch : align(chain->extent.width * 4u, 64u);
+   const uint32_t aligned_h = align(chain->extent.height, 4u);
+   const uint64_t min_bytes = (uint64_t)stride * (uint64_t)aligned_h;
+   const uint64_t total_bytes = MAX2((uint64_t)size, min_bytes);
+   if (!total_bytes || total_bytes > SOFTGPU_MAX_SWD3D_ALLOCATION_SIZE)
+      return NULL;
+
+   HANDLE rel_ev = CreateEventW(NULL, TRUE, TRUE, NULL);
+   if (!rel_ev)
+      return NULL;
+
+   DWM_DX_SHARED_SURFACE_INFO rt_info = {};
+   rt_info.Magic = DWM_DX_SURFACE_INFO_MAGIC;
+   rt_info.Version = DWM_DX_SURFACE_INFO_VERSION_GPU;
+   rt_info.Width = chain->extent.width;
+   rt_info.Height = chain->extent.height;
+   rt_info.Pitch = 0;
+   rt_info.Format = DWM_DX_FORMAT_B8G8R8A8_UNORM;
+
+   SOFTGPU_SWD3D_ALLOCATION_DATA sw_priv = {};
+   sw_priv.Width = chain->extent.width;
+   sw_priv.Height = chain->extent.height;
+   sw_priv.BitsPerPixel = 32;
+   sw_priv.Magic = SOFTGPU_SWD3D_ALLOCATION_MAGIC;
+   sw_priv.Version = SOFTGPU_SWD3D_ALLOCATION_VERSION;
+   sw_priv.ByteSize = (ULONG)total_bytes;
+   sw_priv.Stride = stride;
+   sw_priv.ResourceDimension = 3u;
+   sw_priv.Usage = 0u;
+   sw_priv.BindFlags = 0x28u;
+   sw_priv.MapFlags = 0u;
+   sw_priv.MiscFlags = 0x2u;
+   sw_priv.Format = 87u;
+   sw_priv.SampleCount = 1u;
+   sw_priv.SampleQuality = 0u;
+   sw_priv.MipLevels = 1u;
+   sw_priv.ArraySize = 1u;
+   sw_priv.Depth = 1u;
+
+   D3DDDI_ALLOCATIONINFO alloc_info = {};
+   alloc_info.pPrivateDriverData = &sw_priv;
+   alloc_info.PrivateDriverDataSize = sizeof(sw_priv);
+   alloc_info.VidPnSourceId = D3DDDI_ID_UNINITIALIZED;
+
+   D3DKMT_CREATEALLOCATION create_alloc = {};
+   create_alloc.hDevice = g_wsi_vk_kmt.device;
+   create_alloc.pPrivateRuntimeData = &rt_info;
+   create_alloc.PrivateRuntimeDataSize = sizeof(rt_info);
+   create_alloc.NumAllocations = 1;
+   create_alloc.pAllocationInfo = &alloc_info;
+   create_alloc.Flags.CreateResource = 1;
+   create_alloc.Flags.CreateShared = 1;
+   if (D3DKMTCreateAllocation(&create_alloc) < 0 ||
+       !create_alloc.hResource || !create_alloc.hGlobalShare || !alloc_info.hAllocation) {
+      CloseHandle(rel_ev);
+      return NULL;
+   }
+
+   D3DKMT_LOCK lock_args = {};
+   lock_args.hDevice = g_wsi_vk_kmt.device;
+   lock_args.hAllocation = alloc_info.hAllocation;
+   lock_args.Flags.IgnoreSync = 1;
+   if (D3DKMTLock(&lock_args) < 0 || !lock_args.pData) {
+      D3DKMT_DESTROYALLOCATION destroy_args = {};
+      destroy_args.hDevice = g_wsi_vk_kmt.device;
+      destroy_args.hResource = create_alloc.hResource;
+      (void)D3DKMTDestroyAllocation(&destroy_args);
+      CloseHandle(rel_ev);
+      return NULL;
+   }
+
+   image->kmt.resource = create_alloc.hResource;
+   image->kmt.allocation = alloc_info.hAllocation;
+   image->kmt.shared_handle = (HANDLE)(uintptr_t)create_alloc.hGlobalShare;
+   image->kmt.release_event = rel_ev;
+   image->kmt.mapped = lock_args.pData;
+   return (uint8_t *)lock_args.pData;
+}
+#endif
 
 VKAPI_ATTR VkBool32 VKAPI_CALL
 wsi_GetPhysicalDeviceWin32PresentationSupportKHR(VkPhysicalDevice physicalDevice,
@@ -192,7 +388,11 @@ wsi_win32_surface_get_capabilities(VkIcdSurfaceBase *surf,
        */
       caps->surfaceCapabilities.minImageCount = caps->surfaceCapabilities.maxImageCount = 2;
    } else {
+#ifdef __REACTOS__
+      caps->surfaceCapabilities.minImageCount = wsi_vk_kmt_ready() ? 3 : 1;
+#else
       caps->surfaceCapabilities.minImageCount = 1;
+#endif
       /* Software callbacke, there is no real maximum */
       caps->surfaceCapabilities.maxImageCount = 0;
    }
@@ -400,8 +600,16 @@ wsi_win32_surface_get_present_modes(VkIcdSurfaceBase *surface,
    const VkPresentModeKHR *array;
    size_t array_size;
    if (wsi_device->sw || !wsi_device->win32.get_d3d12_command_queue) {
-      array = present_modes_gdi;
-      array_size = ARRAY_SIZE(present_modes_gdi);
+#ifdef __REACTOS__
+      if (wsi_vk_kmt_ready()) {
+         array = present_modes_dxgi;
+         array_size = ARRAY_SIZE(present_modes_dxgi);
+      } else
+#endif
+      {
+         array = present_modes_gdi;
+         array_size = ARRAY_SIZE(present_modes_gdi);
+      }
    } else {
       array = present_modes_dxgi;
       array_size = ARRAY_SIZE(present_modes_dxgi);
@@ -547,17 +755,21 @@ wsi_win32_image_init(VkDevice device_h,
                      const VkAllocationCallbacks *allocator,
                      struct wsi_win32_image *image)
 {
+   VkIcdSurfaceWin32 *win32_surface = (VkIcdSurfaceWin32 *)create_info->surface;
+   chain->wnd = win32_surface->hwnd;
+   image->chain = chain;
+
    VkResult result = wsi_create_image(&chain->base, &chain->base.image_info,
                                       &image->base);
    if (result != VK_SUCCESS)
       return result;
 
-   VkIcdSurfaceWin32 *win32_surface = (VkIcdSurfaceWin32 *)create_info->surface;
-   chain->wnd = win32_surface->hwnd;
-   image->chain = chain;
-
    if (chain->dxgi)
       return VK_SUCCESS;
+#ifdef __REACTOS__
+   if (image->kmt.shared_handle != NULL)
+      return VK_SUCCESS;
+#endif
 
    chain->chain_dc = GetDC(chain->wnd);
    image->sw.dc = CreateCompatibleDC(chain->chain_dc);
@@ -598,6 +810,29 @@ wsi_win32_image_finish(struct wsi_win32_swapchain *chain,
    if(image->sw.bmp)
       DeleteObject(image->sw.bmp);
    wsi_destroy_image(&chain->base, &image->base);
+#ifdef __REACTOS__
+   if (image->kmt.release_event) {
+      (void)WaitForSingleObject(image->kmt.release_event, 100);
+      CloseHandle(image->kmt.release_event);
+      image->kmt.release_event = NULL;
+   }
+   if (g_wsi_vk_kmt.device && image->kmt.allocation) {
+      D3DKMT_UNLOCK unlock_args = {};
+      unlock_args.hDevice = g_wsi_vk_kmt.device;
+      unlock_args.NumAllocations = 1;
+      unlock_args.phAllocations = &image->kmt.allocation;
+      (void)D3DKMTUnlock(&unlock_args);
+      image->kmt.allocation = 0;
+   }
+   if (g_wsi_vk_kmt.device && image->kmt.resource) {
+      D3DKMT_DESTROYALLOCATION destroy_args = {};
+      destroy_args.hDevice = g_wsi_vk_kmt.device;
+      destroy_args.hResource = image->kmt.resource;
+      (void)D3DKMTDestroyAllocation(&destroy_args);
+      image->kmt.resource = 0;
+   }
+   image->kmt.shared_handle = NULL;
+#endif
 }
 
 static VkResult
@@ -610,7 +845,8 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
    for (uint32_t i = 0; i < chain->base.image_count; i++)
       wsi_win32_image_finish(chain, allocator, &chain->images[i]);
 
-   DeleteDC(chain->chain_dc);
+   if (chain->chain_dc)
+      ReleaseDC(chain->wnd, chain->chain_dc);
 
    if (chain->surface->current_swapchain == chain)
       chain->surface->current_swapchain = NULL;
@@ -737,8 +973,61 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
       return chain->status;
 
    /* acquire timeout has to be explicitly handled for sw wsi */
-   if (!chain->dxgi)
+   if (!chain->dxgi) {
+#ifdef __REACTOS__
+      if (chain->use_kmt_flip) {
+         mtx_lock(&chain->acquire_mutex);
+         for (uint32_t i = 0; i < chain->base.image_count; ++i) {
+            if (chain->images[i].state == WSI_IMAGE_QUEUED &&
+                chain->images[i].kmt.release_event &&
+                WaitForSingleObject(chain->images[i].kmt.release_event, 0) == WAIT_OBJECT_0) {
+               chain->images[i].state = WSI_IMAGE_IDLE;
+            }
+         }
+         if (wsi_win32_find_idle_image(chain, image_index)) {
+            mtx_unlock(&chain->acquire_mutex);
+            return VK_SUCCESS;
+         }
+         if (info->timeout == 0) {
+            mtx_unlock(&chain->acquire_mutex);
+            return VK_NOT_READY;
+         }
+         HANDLE evs[16];
+         uint32_t ev_slots[16], ev_count = 0;
+         for (uint32_t i = 0; i < chain->base.image_count && ev_count < ARRAY_SIZE(evs); ++i) {
+            if (chain->images[i].state == WSI_IMAGE_QUEUED &&
+                chain->images[i].kmt.release_event) {
+               evs[ev_count] = chain->images[i].kmt.release_event;
+               ev_slots[ev_count++] = i;
+            }
+         }
+         mtx_unlock(&chain->acquire_mutex);
+         if (!ev_count)
+            return wsi_win32_acquire_idle_cpu_image(chain, info, image_index);
+
+         DWORD wait_ms = (info->timeout == UINT64_MAX) ? INFINITE
+            : (DWORD)MIN2(info->timeout / 1000000ull, (uint64_t)0x7fffffffull);
+         DWORD wr = WaitForMultipleObjects(ev_count, evs, FALSE, wait_ms);
+         if (wr == WAIT_TIMEOUT)
+            return VK_TIMEOUT;
+         if (wr < WAIT_OBJECT_0 || wr >= WAIT_OBJECT_0 + ev_count)
+            return VK_ERROR_OUT_OF_DATE_KHR;
+
+         mtx_lock(&chain->acquire_mutex);
+         for (uint32_t i = 0; i < chain->base.image_count; ++i) {
+            if (chain->images[i].state == WSI_IMAGE_QUEUED &&
+                chain->images[i].kmt.release_event &&
+                WaitForSingleObject(chain->images[i].kmt.release_event, 0) == WAIT_OBJECT_0) {
+               chain->images[i].state = WSI_IMAGE_IDLE;
+            }
+         }
+         bool ok_img = wsi_win32_find_idle_image(chain, image_index);
+         mtx_unlock(&chain->acquire_mutex);
+         return ok_img ? VK_SUCCESS : VK_TIMEOUT;
+      }
+#endif
       return wsi_win32_acquire_idle_cpu_image(chain, info, image_index);
+   }
 
    if (wsi_win32_find_idle_image(chain, image_index))
       return VK_SUCCESS;
@@ -819,6 +1108,33 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
 
    if (chain->dxgi)
       return wsi_win32_queue_present_dxgi(chain, image, damage);
+
+#ifdef __REACTOS__
+   if (image->kmt.shared_handle != NULL && g_wsi_vk_kmt.publish_fn != NULL) {
+      if (!IsWindow(chain->wnd) || IsIconic(chain->wnd) || !IsWindowVisible(chain->wnd)) {
+         wsi_win32_set_image_idle(chain, image);
+         return VK_SUCCESS;
+      }
+      ResetEvent(image->kmt.release_event);
+      DWORD pub_flags = chain->alpha_premultiplied ? DWM_DX_PUBLISH_PREMULTIPLIED : 0;
+      HRESULT hr = g_wsi_vk_kmt.publish_fn(chain->wnd,
+                                           g_wsi_vk_kmt.luid,
+                                           image->kmt.shared_handle,
+                                           chain->extent.width,
+                                           chain->extent.height,
+                                           image->kmt.release_event,
+                                           pub_flags);
+      if (SUCCEEDED(hr)) {
+         mtx_lock(&chain->acquire_mutex);
+         image->state = WSI_IMAGE_QUEUED;
+         mtx_unlock(&chain->acquire_mutex);
+         return VK_SUCCESS;
+      }
+      SetEvent(image->kmt.release_event);
+      wsi_win32_set_image_idle(chain, image);
+      return VK_SUCCESS;
+   }
+#endif
 
    char *ptr = (char *)image->base.cpu_map;
    char *dptr = (char *)image->sw.ppvBits;
@@ -962,6 +1278,22 @@ wsi_win32_surface_create_swapchain(
    bool supports_dxgi = wsi->dxgi.factory &&
                         wsi->dxgi.dcomp &&
                         wsi->wsi->win32.get_d3d12_command_queue;
+   chain->extent = create_info->imageExtent;
+#ifdef __REACTOS__
+   chain->alpha_premultiplied =
+      (create_info->compositeAlpha == VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR);
+   if (!supports_dxgi &&
+       wsi_device->sw &&
+       wsi_device->has_import_memory_host &&
+       !(WSI_DEBUG & WSI_DEBUG_NOSHM) &&
+       num_images >= 2 &&
+       (create_info->imageFormat == VK_FORMAT_B8G8R8A8_UNORM ||
+        create_info->imageFormat == VK_FORMAT_B8G8R8A8_SRGB) &&
+       !GetPropW(surface->base.hwnd, L"ReactOS.Dwm.GpuOutput") &&
+       wsi_vk_kmt_ready()) {
+      cpu_image_params.alloc_shm = wsi_win32_alloc_image_shm;
+   }
+#endif
    struct wsi_base_image_params *image_params = supports_dxgi ?
       &dxgi_image_params.base : &cpu_image_params.base;
 
@@ -1003,6 +1335,10 @@ wsi_win32_surface_create_swapchain(
 
       chain->base.image_count++;
    }
+#ifdef __REACTOS__
+   if (num_images > 0 && chain->images[0].kmt.shared_handle != NULL)
+      chain->use_kmt_flip = true;
+#endif
 
    *swapchain_out = &chain->base;
 

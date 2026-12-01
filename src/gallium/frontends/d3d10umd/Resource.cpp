@@ -1215,18 +1215,22 @@ ResourceUpdateSubResourceUP(D3D10DDI_HDEVICE hDevice,                // IN
 
    struct pipe_transfer *transfer;
    void *map;
+   const unsigned discard_flag =
+      (!pDstBox && dst_resource->last_level == 0 && dst_resource->array_size <= 1)
+         ? PIPE_MAP_DISCARD_WHOLE_RESOURCE
+         : PIPE_MAP_DISCARD_RANGE;
    if (pDstResource->buffer) {
       map = pipe->buffer_map(pipe,
                               dst_resource,
                               level,
-                              PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE,
+                              PIPE_MAP_WRITE | discard_flag,
                               &box,
                               &transfer);
    } else {
       map = pipe->texture_map(pipe,
                               dst_resource,
                               level,
-                              PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE,
+                              PIPE_MAP_WRITE | discard_flag,
                               &box,
                               &transfer);
    }

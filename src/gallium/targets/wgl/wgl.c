@@ -38,6 +38,9 @@
 
 #include "util/u_debug.h"
 #include "util/u_inlines.h"
+#include "util/u_math.h"
+#include "util/u_memory.h"
+#include "util/u_thread.h"
 #include "util/os_time.h"
 #include "util/box.h"
 #include "stw_winsys.h"
@@ -47,6 +50,10 @@
 #include "pipe/p_context.h"
 #include "frontend/winsys_handle.h"
 #include "drm-uapi/drm_fourcc.h"
+#include "winddk_compat.h"
+#include <d3dkmthk.h>
+#include <dwmframe.h>
+#include <drivers/directx/softgpu_2d_shared.h>
 
 #ifdef GALLIUM_SOFTPIPE
 #include "softpipe/sp_texture.h"
@@ -103,12 +110,80 @@ static bool use_crocus = false;
 static const char *created_driver_name = NULL;
 
 static bool wgl_can_compose(void);
+#if defined(GALLIUM_LLVMPIPE) || defined(GALLIUM_SOFTPIPE)
+static bool wgl_softgpu_kmt_ready(void);
+static LUID wgl_softgpu_get_luid(void);
+#endif
 
 #if defined(GALLIUM_VC4) || defined(GALLIUM_V3D) || defined(GALLIUM_CROCUS)
 struct stw_shared_surface {
    struct pipe_resource *resource;
 };
 #endif
+
+static bool
+wgl_has_hardware_backend_adapter(bool require_d3d12_umd)
+{
+   D3DKMT_ENUMADAPTERS2 enum_adapters;
+   D3DKMT_ADAPTERINFO infos[16];
+   bool allow = false;
+
+   memset(&enum_adapters, 0, sizeof(enum_adapters));
+   memset(infos, 0, sizeof(infos));
+   enum_adapters.NumAdapters = ARRAY_SIZE(infos);
+   enum_adapters.pAdapters = infos;
+   if (D3DKMTEnumAdapters2(&enum_adapters) < 0 || enum_adapters.NumAdapters == 0)
+      return false;
+
+   for (ULONG i = 0; i < enum_adapters.NumAdapters && i < ARRAY_SIZE(infos); ++i) {
+      D3DKMT_ADAPTERTYPE adapter_type;
+      D3DKMT_ADAPTERREGISTRYINFO reg_info;
+      D3DKMT_QUERYADAPTERINFO query;
+      bool is_sw = false;
+
+      memset(&adapter_type, 0, sizeof(adapter_type));
+      memset(&query, 0, sizeof(query));
+      query.hAdapter = infos[i].hAdapter;
+      query.Type = KMTQAITYPE_ADAPTERTYPE;
+      query.pPrivateDriverData = &adapter_type;
+      query.PrivateDriverDataSize = sizeof(adapter_type);
+      if (D3DKMTQueryAdapterInfo(&query) >= 0 && adapter_type.SoftwareDevice)
+         is_sw = true;
+
+      memset(&reg_info, 0, sizeof(reg_info));
+      query.Type = KMTQAITYPE_ADAPTERREGISTRYINFO;
+      query.pPrivateDriverData = &reg_info;
+      query.PrivateDriverDataSize = sizeof(reg_info);
+      if (D3DKMTQueryAdapterInfo(&query) >= 0 &&
+          wcsstr(reg_info.AdapterString, L"Basic") != NULL)
+         is_sw = true;
+
+      if (!is_sw && !allow) {
+         if (require_d3d12_umd) {
+            D3DKMT_UMDFILENAMEINFO umd_name;
+            memset(&umd_name, 0, sizeof(umd_name));
+            umd_name.Version = KMTUMDVERSION_DX12;
+            query.Type = KMTQAITYPE_UMDRIVERNAME;
+            query.pPrivateDriverData = &umd_name;
+            query.PrivateDriverDataSize = sizeof(umd_name);
+            if (D3DKMTQueryAdapterInfo(&query) >= 0 && umd_name.UmdFileName[0])
+               allow = true;
+         } else {
+            allow = true;
+         }
+      }
+
+      D3DKMT_CLOSEADAPTER close_arg = { infos[i].hAdapter };
+      (void)D3DKMTCloseAdapter(&close_arg);
+   }
+   if (allow && require_d3d12_umd) {
+      HMODULE dxil = LoadLibraryW(L"dxil.dll");
+      if (!dxil)
+         return false;
+      FreeLibrary(dxil);
+   }
+   return allow;
+}
 
 static struct pipe_screen *
 wgl_screen_create_by_name(HDC hDC, const char* driver, struct sw_winsys *winsys)
@@ -124,6 +199,8 @@ wgl_screen_create_by_name(HDC hDC, const char* driver, struct sw_winsys *winsys)
 #endif
 #ifdef GALLIUM_D3D12
    if (strcmp(driver, "d3d12") == 0) {
+      if (!wgl_has_hardware_backend_adapter(true))
+         return NULL;
       screen = d3d12_wgl_create_screen(winsys, hDC);
       if (screen)
          use_d3d12 = true;
@@ -131,6 +208,8 @@ wgl_screen_create_by_name(HDC hDC, const char* driver, struct sw_winsys *winsys)
 #endif
 #ifdef GALLIUM_ZINK
    if (strcmp(driver, "zink") == 0) {
+      if (!wgl_has_hardware_backend_adapter(false))
+         return NULL;
       screen = zink_create_screen(winsys, NULL);
       if (screen)
          use_zink = true;
@@ -315,6 +394,17 @@ wgl_get_adapter_luid(struct pipe_screen* screen,
    HDC hDC,
    LUID* adapter_luid)
 {
+   (void)screen;
+#if defined(GALLIUM_LLVMPIPE) || defined(GALLIUM_SOFTPIPE)
+   if (
+#ifdef GALLIUM_LLVMPIPE
+       use_llvmpipe &&
+#endif
+       wgl_softgpu_kmt_ready()) {
+      *adapter_luid = wgl_softgpu_get_luid();
+      return true;
+   }
+#endif
    if (!stw_dev || !stw_dev->callbacks.pfnGetAdapterLuid)
       return false;
 
@@ -538,23 +628,285 @@ wgl_compose(struct pipe_screen *screen,
 }
 #endif
 
-#ifdef GALLIUM_V3D
+#if defined(GALLIUM_LLVMPIPE) || defined(GALLIUM_SOFTPIPE)
+struct wgl_softgpu_kmt_state
+{
+   bool checked;
+   bool ready;
+   D3DKMT_HANDLE adapter;
+   D3DKMT_HANDLE device;
+   LUID luid;
+};
+
+struct wgl_softgpu_shared_alloc
+{
+   D3DKMT_HANDLE device;
+   D3DKMT_HANDLE resource;
+   D3DKMT_HANDLE allocation;
+};
+
+static once_flag g_wgl_kmt_once = ONCE_FLAG_INIT;
+static struct wgl_softgpu_kmt_state g_wgl_kmt;
+
+static void
+wgl_softgpu_kmt_init_once(void)
+{
+   D3DKMT_ENUMADAPTERS2 enum_adapters;
+   D3DKMT_ADAPTERINFO infos[16];
+   D3DKMT_ADAPTERINFO chosen;
+   bool found = false;
+
+   g_wgl_kmt.checked = true;
+   memset(&enum_adapters, 0, sizeof(enum_adapters));
+   memset(infos, 0, sizeof(infos));
+   enum_adapters.NumAdapters = ARRAY_SIZE(infos);
+   enum_adapters.pAdapters = infos;
+   if (D3DKMTEnumAdapters2(&enum_adapters) < 0 || enum_adapters.NumAdapters == 0)
+      return;
+
+   memset(&chosen, 0, sizeof(chosen));
+   for (ULONG i = 0; i < enum_adapters.NumAdapters && i < ARRAY_SIZE(infos); ++i) {
+      D3DKMT_ADAPTERTYPE adapter_type;
+      D3DKMT_QUERYADAPTERINFO query;
+      memset(&adapter_type, 0, sizeof(adapter_type));
+      memset(&query, 0, sizeof(query));
+      query.hAdapter = infos[i].hAdapter;
+      query.Type = KMTQAITYPE_ADAPTERTYPE;
+      query.pPrivateDriverData = &adapter_type;
+      query.PrivateDriverDataSize = sizeof(adapter_type);
+      if (!found &&
+          D3DKMTQueryAdapterInfo(&query) >= 0 &&
+          adapter_type.SoftwareDevice &&
+          adapter_type.DisplaySupported) {
+         chosen = infos[i];
+         found = true;
+      } else {
+         D3DKMT_CLOSEADAPTER close_arg = { infos[i].hAdapter };
+         (void)D3DKMTCloseAdapter(&close_arg);
+      }
+   }
+
+   if (!found || !chosen.hAdapter)
+      return;
+
+   D3DKMT_CREATEDEVICE create_dev;
+   memset(&create_dev, 0, sizeof(create_dev));
+   create_dev.hAdapter = chosen.hAdapter;
+   if (D3DKMTCreateDevice(&create_dev) < 0 || !create_dev.hDevice) {
+      D3DKMT_CLOSEADAPTER close_arg = { chosen.hAdapter };
+      (void)D3DKMTCloseAdapter(&close_arg);
+      return;
+   }
+
+   g_wgl_kmt.adapter = chosen.hAdapter;
+   g_wgl_kmt.device = create_dev.hDevice;
+   g_wgl_kmt.luid = chosen.AdapterLuid;
+   g_wgl_kmt.ready = true;
+}
+
+static bool
+wgl_softgpu_kmt_ready(void)
+{
+   call_once(&g_wgl_kmt_once, wgl_softgpu_kmt_init_once);
+   return g_wgl_kmt.ready;
+}
+
+static LUID
+wgl_softgpu_get_luid(void)
+{
+   call_once(&g_wgl_kmt_once, wgl_softgpu_kmt_init_once);
+   return g_wgl_kmt.luid;
+}
+
+static void
+wgl_softgpu_destroy_shared_alloc(void *priv)
+{
+   struct wgl_softgpu_shared_alloc *alloc = (struct wgl_softgpu_shared_alloc *)priv;
+   if (!alloc)
+      return;
+
+   if (alloc->device && alloc->allocation) {
+      D3DKMT_UNLOCK unlock_args;
+      memset(&unlock_args, 0, sizeof(unlock_args));
+      unlock_args.hDevice = alloc->device;
+      unlock_args.NumAllocations = 1;
+      unlock_args.phAllocations = &alloc->allocation;
+      (void)D3DKMTUnlock(&unlock_args);
+   }
+   if (alloc->device && alloc->resource) {
+      D3DKMT_DESTROYALLOCATION destroy_args;
+      memset(&destroy_args, 0, sizeof(destroy_args));
+      destroy_args.hDevice = alloc->device;
+      destroy_args.hResource = alloc->resource;
+      (void)D3DKMTDestroyAllocation(&destroy_args);
+   }
+   FREE(alloc);
+}
+
+static struct pipe_resource *
+wgl_softgpu_create_shared_texture(struct pipe_screen *screen,
+                                  const struct pipe_resource *templ,
+                                  bool scanout,
+                                  uint32_t *global_share)
+{
+   if (global_share)
+      *global_share = 0;
+   if (scanout || !screen || !templ || !global_share || !wgl_softgpu_kmt_ready() ||
+       templ->target != PIPE_TEXTURE_2D ||
+       (templ->format != PIPE_FORMAT_B8G8R8A8_UNORM &&
+        templ->format != PIPE_FORMAT_B8G8R8X8_UNORM) ||
+       templ->last_level || templ->array_size != 1 || templ->depth0 != 1 ||
+       templ->nr_samples > 1 || !templ->width0 || !templ->height0)
+      return NULL;
+
+   const uint32_t stride = align(templ->width0 * 4u, 64u);
+   const uint32_t aligned_h = align(templ->height0, 4u);
+   const uint64_t total_bytes = (uint64_t)stride * (uint64_t)aligned_h;
+   if (!total_bytes || total_bytes > SOFTGPU_MAX_SWD3D_ALLOCATION_SIZE)
+      return NULL;
+
+   DWM_DX_SHARED_SURFACE_INFO rt_info;
+   memset(&rt_info, 0, sizeof(rt_info));
+   rt_info.Magic = DWM_DX_SURFACE_INFO_MAGIC;
+   rt_info.Version = DWM_DX_SURFACE_INFO_VERSION_GPU;
+   rt_info.Width = templ->width0;
+   rt_info.Height = templ->height0;
+   rt_info.Pitch = 0;
+   rt_info.Format = DWM_DX_FORMAT_B8G8R8A8_UNORM;
+
+   SOFTGPU_SWD3D_ALLOCATION_DATA sw_priv;
+   memset(&sw_priv, 0, sizeof(sw_priv));
+   sw_priv.Width = templ->width0;
+   sw_priv.Height = templ->height0;
+   sw_priv.BitsPerPixel = 32;
+   sw_priv.Magic = SOFTGPU_SWD3D_ALLOCATION_MAGIC;
+   sw_priv.Version = SOFTGPU_SWD3D_ALLOCATION_VERSION;
+   sw_priv.ByteSize = (ULONG)total_bytes;
+   sw_priv.Stride = stride;
+   sw_priv.ResourceDimension = 3u;
+   sw_priv.Usage = 0u;
+   sw_priv.BindFlags = 0x28u;
+   sw_priv.MapFlags = 0u;
+   sw_priv.MiscFlags = 0x2u;
+   sw_priv.Format = (templ->format == PIPE_FORMAT_B8G8R8X8_UNORM) ? 88u : 87u;
+   sw_priv.SampleCount = 1u;
+   sw_priv.SampleQuality = 0u;
+   sw_priv.MipLevels = 1u;
+   sw_priv.ArraySize = 1u;
+   sw_priv.Depth = 1u;
+
+   D3DDDI_ALLOCATIONINFO alloc_info;
+   memset(&alloc_info, 0, sizeof(alloc_info));
+   alloc_info.pPrivateDriverData = &sw_priv;
+   alloc_info.PrivateDriverDataSize = sizeof(sw_priv);
+   alloc_info.VidPnSourceId = D3DDDI_ID_UNINITIALIZED;
+
+   D3DKMT_CREATEALLOCATION create_alloc;
+   memset(&create_alloc, 0, sizeof(create_alloc));
+   create_alloc.hDevice = g_wgl_kmt.device;
+   create_alloc.pPrivateRuntimeData = &rt_info;
+   create_alloc.PrivateRuntimeDataSize = sizeof(rt_info);
+   create_alloc.NumAllocations = 1;
+   create_alloc.pAllocationInfo = &alloc_info;
+   create_alloc.Flags.CreateResource = 1;
+   create_alloc.Flags.CreateShared = 1;
+   if (D3DKMTCreateAllocation(&create_alloc) < 0 ||
+       !create_alloc.hResource || !create_alloc.hGlobalShare || !alloc_info.hAllocation)
+      return NULL;
+
+   D3DKMT_LOCK lock_args;
+   memset(&lock_args, 0, sizeof(lock_args));
+   lock_args.hDevice = g_wgl_kmt.device;
+   lock_args.hAllocation = alloc_info.hAllocation;
+   lock_args.Flags.IgnoreSync = 1;
+   if (D3DKMTLock(&lock_args) < 0 || !lock_args.pData) {
+      D3DKMT_DESTROYALLOCATION destroy_args = {};
+      destroy_args.hDevice = g_wgl_kmt.device;
+      destroy_args.hResource = create_alloc.hResource;
+      (void)D3DKMTDestroyAllocation(&destroy_args);
+      return NULL;
+   }
+
+   struct wgl_softgpu_shared_alloc *holder = CALLOC_STRUCT(wgl_softgpu_shared_alloc);
+   if (!holder) {
+      D3DKMT_UNLOCK unlock_args = {};
+      unlock_args.hDevice = g_wgl_kmt.device;
+      unlock_args.NumAllocations = 1;
+      unlock_args.phAllocations = &alloc_info.hAllocation;
+      (void)D3DKMTUnlock(&unlock_args);
+      D3DKMT_DESTROYALLOCATION destroy_args = {};
+      destroy_args.hDevice = g_wgl_kmt.device;
+      destroy_args.hResource = create_alloc.hResource;
+      (void)D3DKMTDestroyAllocation(&destroy_args);
+      return NULL;
+   }
+   holder->device = g_wgl_kmt.device;
+   holder->resource = create_alloc.hResource;
+   holder->allocation = alloc_info.hAllocation;
+
+   struct gdi_sw_external_buffer ext = {
+      .magic = GDI_SW_EXTERNAL_BUFFER_MAGIC,
+      .data = lock_args.pData,
+      .stride = stride,
+      .size = (unsigned)total_bytes,
+      .destroy = wgl_softgpu_destroy_shared_alloc,
+      .destroy_priv = holder,
+   };
+   struct winsys_handle whandle = {};
+   whandle.type = WINSYS_HANDLE_TYPE_SHARED;
+   whandle.handle = &ext;
+   whandle.stride = stride;
+
+   struct pipe_resource layout = *templ;
+   layout.bind |= PIPE_BIND_RENDER_TARGET | PIPE_BIND_SHARED | PIPE_BIND_DISPLAY_TARGET;
+   struct pipe_resource *res = screen->resource_from_handle(
+      screen, &layout, &whandle, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);
+   if (!res) {
+      wgl_softgpu_destroy_shared_alloc(holder);
+      return NULL;
+   }
+
+   *global_share = create_alloc.hGlobalShare;
+   return res;
+}
+#endif
+
 static struct pipe_resource *
 wgl_shared_texture_create(struct pipe_screen *screen,
                           const struct pipe_resource *templ,
                           bool scanout,
                           HANDLE *share)
 {
-   struct pipe_resource *resource;
+   struct pipe_resource *resource = NULL;
    uint32_t global_share = 0;
 
    *share = NULL;
-   if (!use_v3d)
-      return NULL;
-   resource = v3d_d3dkmt_create_shared_texture(screen, templ, scanout,
-                                               &global_share);
-   *share = (HANDLE)(uintptr_t)global_share;
-   return resource;
+#ifdef GALLIUM_V3D
+   if (use_v3d) {
+      resource = v3d_d3dkmt_create_shared_texture(screen, templ, scanout,
+                                                  &global_share);
+      *share = (HANDLE)(uintptr_t)global_share;
+      return resource;
+   }
+#endif
+#if defined(GALLIUM_LLVMPIPE) || defined(GALLIUM_SOFTPIPE)
+   if (
+#ifdef GALLIUM_LLVMPIPE
+       use_llvmpipe ||
+#endif
+#ifdef GALLIUM_SOFTPIPE
+       strcmp(created_driver_name ? created_driver_name : "", "softpipe") == 0 ||
+#endif
+       false) {
+      resource = wgl_softgpu_create_shared_texture(screen, templ, scanout, &global_share);
+      *share = (HANDLE)(uintptr_t)global_share;
+      return resource;
+   }
+#endif
+   (void)screen;
+   (void)templ;
+   (void)scanout;
+   return NULL;
 }
 
 static bool
@@ -563,18 +915,35 @@ wgl_signal_completion(struct pipe_screen *screen,
                       HANDLE event)
 {
    struct pipe_fence_handle *fence = NULL;
-   bool complete;
+   bool complete = false;
 
-   if (!use_v3d || !context || !event)
+   if (!context || !event)
       return false;
-   context->flush(context, &fence, 0);
-   if (!fence)
-      return false;
-   complete = v3d_d3dkmt_fence_signal_event(screen, fence, event);
-   screen->fence_reference(screen, &fence, NULL);
-   return complete;
-}
+#ifdef GALLIUM_V3D
+   if (use_v3d) {
+      context->flush(context, &fence, 0);
+      if (!fence)
+         return false;
+      complete = v3d_d3dkmt_fence_signal_event(screen, fence, event);
+      screen->fence_reference(screen, &fence, NULL);
+      return complete;
+   }
 #endif
+#if defined(GALLIUM_LLVMPIPE) || defined(GALLIUM_SOFTPIPE)
+   context->flush(context, &fence, PIPE_FLUSH_END_OF_FRAME);
+   if (fence) {
+      if (screen && screen->fence_finish)
+         (void)screen->fence_finish(screen, NULL, fence, OS_TIMEOUT_INFINITE);
+      if (screen && screen->fence_reference)
+         screen->fence_reference(screen, &fence, NULL);
+   }
+   complete = SetEvent(event) != FALSE;
+   return complete;
+#else
+   (void)screen;
+   return false;
+#endif
+}
 
 static bool
 wgl_present_region(struct pipe_screen *screen, struct pipe_context *ctx,
@@ -614,6 +983,14 @@ wgl_can_compose(void)
    if (use_crocus)
       return true;
 #endif
+#ifdef GALLIUM_LLVMPIPE
+   if (use_llvmpipe)
+      return wgl_softgpu_kmt_ready();
+#endif
+#ifdef GALLIUM_SOFTPIPE
+   if (created_driver_name && strcmp(created_driver_name, "softpipe") == 0)
+      return wgl_softgpu_kmt_ready();
+#endif
    return false;
 }
 
@@ -640,13 +1017,8 @@ static struct stw_winsys stw_winsys = {
    NULL,
    &wgl_present_region,
    &wgl_can_compose,
-#ifdef GALLIUM_V3D
    &wgl_shared_texture_create,
    &wgl_signal_completion,
-#else
-   NULL, /* shared_texture_create */
-   NULL, /* signal_completion */
-#endif
 };
 
 

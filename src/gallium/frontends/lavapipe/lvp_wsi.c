@@ -47,6 +47,7 @@ lvp_init_wsi(struct lvp_physical_device *physical_device)
       return result;
 
    physical_device->wsi_device.wants_linear = true;
+   physical_device->wsi_device.force_bgra8_unorm_first = true;
    physical_device->vk.wsi_device = &physical_device->wsi_device;
 
    return VK_SUCCESS;

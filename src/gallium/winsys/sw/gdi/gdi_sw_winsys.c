@@ -43,6 +43,7 @@
 #include "util/u_math.h"
 #include "util/u_memory.h"
 #include "frontend/sw_winsys.h"
+#include "frontend/winsys_handle.h"
 #include "gdi_sw_winsys.h"
 #include "wgl/stw_gdishim.h"
 
@@ -57,6 +58,8 @@ struct gdi_sw_displaytarget
    unsigned size;
 
    void *data;
+   void (*destroy_callback)(void *priv);
+   void *destroy_priv;
 
    BITMAPV5HEADER bmi;
 };
@@ -134,7 +137,10 @@ gdi_sw_displaytarget_destroy(struct sw_winsys *winsys,
 {
    struct gdi_sw_displaytarget *gdt = gdi_sw_displaytarget(dt);
 
-   align_free(gdt->data);
+   if (gdt->destroy_callback)
+      gdt->destroy_callback(gdt->destroy_priv);
+   else
+      align_free(gdt->data);
    FREE(gdt);
 }
 
@@ -220,8 +226,45 @@ gdi_sw_displaytarget_from_handle(struct sw_winsys *winsys,
                                  struct winsys_handle *whandle,
                                  unsigned *stride)
 {
-   assert(0);
-   return NULL;
+   const struct gdi_sw_external_buffer *ext;
+   struct gdi_sw_displaytarget *gdt;
+   unsigned cpp;
+
+   (void)winsys;
+   if (!templet || !whandle || !whandle->handle)
+      return NULL;
+
+   ext = (const struct gdi_sw_external_buffer *)whandle->handle;
+   if (ext->magic != GDI_SW_EXTERNAL_BUFFER_MAGIC || !ext->data || !ext->stride)
+      return NULL;
+
+   cpp = util_format_get_blocksize(templet->format);
+   if (!cpp)
+      return NULL;
+
+   gdt = CALLOC_STRUCT(gdi_sw_displaytarget);
+   if (!gdt)
+      return NULL;
+
+   gdt->format = templet->format;
+   gdt->width = templet->width0;
+   gdt->height = templet->height0;
+   gdt->stride = ext->stride;
+   gdt->size = ext->size;
+   gdt->data = ext->data;
+   gdt->destroy_callback = ext->destroy;
+   gdt->destroy_priv = ext->destroy_priv;
+
+   gdt->bmi.bV5Size = sizeof(BITMAPV5HEADER);
+   gdt->bmi.bV5Width = (long)(gdt->stride / cpp);
+   gdt->bmi.bV5Height = -(long)templet->height0;
+   gdt->bmi.bV5Planes = 1;
+   gdt->bmi.bV5BitCount = util_format_get_blocksizebits(templet->format);
+   gdt->bmi.bV5Compression = BI_RGB;
+
+   if (stride)
+      *stride = gdt->stride;
+   return (struct sw_displaytarget *)gdt;
 }
 
 

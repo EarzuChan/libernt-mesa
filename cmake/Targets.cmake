@@ -1997,20 +1997,14 @@ target_include_directories(wgl PRIVATE
     "${PROJECT_SOURCE_DIR}/src/mesa"
     "${PROJECT_BINARY_DIR}/src/util/format"
 )
-if(MESA_V3D)
-    target_include_directories(wgl PRIVATE
-        "${MESA_LIBERNT_INCLUDE_DIR}"
-    )
-endif()
+target_include_directories(wgl PRIVATE
+    "${MESA_LIBERNT_INCLUDE_DIR}"
+)
 target_compile_options(wgl PRIVATE
     "$<$<COMPILE_LANGUAGE:C>:-DNO_REGEX>"
     "$<$<COMPILE_LANGUAGE:C>:-D_GDI32_>"
+    "$<$<COMPILE_LANGUAGE:C>:-DHAVE_ROS_SHARED_TEXTURE>"
 )
-if(MESA_V3D)
-    target_compile_options(wgl PRIVATE
-        "$<$<COMPILE_LANGUAGE:C>:-DHAVE_ROS_SHARED_TEXTURE>"
-    )
-endif()
 
 # mesa_gallium
 add_library(mesa_gallium SHARED EXCLUDE_FROM_ALL)
@@ -2044,6 +2038,8 @@ target_include_directories(mesa_gallium PRIVATE
     "${PROJECT_SOURCE_DIR}/src/compiler"
     "${PROJECT_BINARY_DIR}/src/util"
     "${PROJECT_BINARY_DIR}/src/util/format"
+    "${PROJECT_SOURCE_DIR}/include/winddk"
+    "${MESA_LIBERNT_INCLUDE_DIR}"
 )
 if(MESA_V3D)
     target_include_directories(mesa_gallium PRIVATE

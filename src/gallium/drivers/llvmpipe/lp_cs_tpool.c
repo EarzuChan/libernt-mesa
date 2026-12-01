@@ -112,14 +112,26 @@ lp_cs_tpool_create(unsigned num_threads)
 
    list_inithead(&pool->workqueue);
    assert (num_threads <= LP_MAX_THREADS);
-   for (unsigned i = 0; i < num_threads; i++) {
+   pool->max_threads = num_threads;
+   pool->num_threads = 0;
+   pool->started = (num_threads == 0);
+   return pool;
+}
+
+static void
+lp_cs_tpool_ensure_started_locked(struct lp_cs_tpool *pool)
+{
+   if (pool->started || pool->shutdown)
+      return;
+   unsigned created = pool->max_threads;
+   for (unsigned i = 0; i < created; i++) {
       if (thrd_success != u_thread_create(pool->threads + i, lp_cs_tpool_worker, pool)) {
-         num_threads = i;  /* previous thread is max */
+         created = i;
          break;
       }
    }
-   pool->num_threads = num_threads;
-   return pool;
+   pool->num_threads = created;
+   pool->started = true;
 }
 
 void
@@ -148,7 +160,13 @@ lp_cs_tpool_queue_task(struct lp_cs_tpool *pool,
 {
    struct lp_cs_tpool_task *task;
 
-   if (pool->num_threads == 0) {
+   mtx_lock(&pool->m);
+   if (!pool->started)
+      lp_cs_tpool_ensure_started_locked(pool);
+   unsigned active_threads = pool->num_threads;
+   mtx_unlock(&pool->m);
+
+   if (active_threads == 0) {
       struct lp_cs_local_mem lmem;
 
       struct lp_cs_job_info *job_info = data;
@@ -181,8 +199,8 @@ lp_cs_tpool_queue_task(struct lp_cs_tpool *pool,
    task->data = data;
    task->iter_total = num_iters;
 
-   task->iter_per_thread = num_iters / pool->num_threads;
-   task->iter_remainder = num_iters % pool->num_threads;
+   task->iter_per_thread = num_iters / active_threads;
+   task->iter_remainder = num_iters % active_threads;
 
    cnd_init(&task->finish);
 

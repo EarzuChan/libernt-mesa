@@ -3538,7 +3538,7 @@ wsi_create_cpu_linear_image_mem(const struct wsi_swapchain *chain,
 
    void *sw_host_ptr = NULL;
    if (info->alloc_shm)
-      sw_host_ptr = info->alloc_shm(image, layout.size);
+      sw_host_ptr = info->alloc_shm(image, MAX2(reqs.size, layout.size));
 
    VkImportMemoryHostPointerInfoEXT host_ptr_info;
    if (sw_host_ptr != NULL) {
@@ -3611,7 +3611,7 @@ wsi_configure_cpu_image(const struct wsi_swapchain *chain,
           chain->blit.type == WSI_SWAPCHAIN_BUFFER_BLIT);
 
    VkExternalMemoryHandleTypeFlags handle_types = 0;
-   if (params->alloc_shm && chain->blit.type != WSI_SWAPCHAIN_NO_BLIT)
+   if (params->alloc_shm)
       handle_types = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
 
    VkResult result = wsi_configure_image(chain, pCreateInfo,

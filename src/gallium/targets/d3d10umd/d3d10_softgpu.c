@@ -68,6 +68,8 @@ struct softgpu_d3d_winsys
    struct sw_winsys base;
    struct pipe_screen *outer_screen;
    bool has_kmt;
+   bool is_llvmpipe;
+   bool present_flushed;
    HANDLE runtime_device;
    D3DDDI_DEVICECALLBACKS callbacks;
    HANDLE kmt_context;
@@ -605,8 +607,11 @@ d3d10_create_screen(void *adapter, void *device, const void *callbacks)
    driver = debug_get_option("GALLIUM_DRIVER", default_driver);
 
 #ifdef GALLIUM_LLVMPIPE
-   if (strcmp(driver, "llvmpipe") == 0)
+   if (strcmp(driver, "llvmpipe") == 0) {
       screen = llvmpipe_create_screen(&ws->base);
+      if (screen != NULL)
+         ws->is_llvmpipe = true;
+   }
 #else
    (void)driver;
 #endif
@@ -651,6 +656,7 @@ void
 d3d10_finish_present(struct pipe_context *pipe)
 {
    struct pipe_fence_handle *fence = NULL;
+   struct softgpu_d3d_winsys *ws;
 
    if (!pipe || !pipe->screen)
       return;
@@ -661,6 +667,9 @@ d3d10_finish_present(struct pipe_context *pipe)
       if (pipe->screen->fence_reference)
          pipe->screen->fence_reference(pipe->screen, &fence, NULL);
    }
+   ws = softgpu_winsys_from_screen(pipe->screen);
+   if (ws)
+      ws->present_flushed = true;
 }
 
 struct pipe_resource *
@@ -882,7 +891,9 @@ d3d10_rotate_resource_identities(struct pipe_context *pipe,
    if (!ws)
       return false;
 
-   d3d10_finish_present(pipe);
+   if (!ws->present_flushed)
+      d3d10_finish_present(pipe);
+   ws->present_flushed = false;
 
    mtx_lock(&ws->lock);
    for (unsigned i = 0; i < count; ++i) {
@@ -933,8 +944,10 @@ d3d10_rotate_resource_identities(struct pipe_context *pipe,
    targets[count - 1]->heap_backed = first_heap;
 
 #ifdef GALLIUM_LLVMPIPE
-   for (unsigned i = 0; i < count; ++i)
-      llvmpipe_resource(resources[i])->tex_data = targets[i]->data;
+   if (ws->is_llvmpipe) {
+      for (unsigned i = 0; i < count; ++i)
+         llvmpipe_resource(resources[i])->tex_data = targets[i]->data;
+   }
 #endif
 
    mtx_unlock(&ws->lock);

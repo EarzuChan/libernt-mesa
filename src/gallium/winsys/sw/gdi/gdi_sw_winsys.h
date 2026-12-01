@@ -6,6 +6,18 @@
 #include "util/compiler.h"
 #include "frontend/sw_winsys.h"
 
+#define GDI_SW_EXTERNAL_BUFFER_MAGIC 0x47535745u
+
+struct gdi_sw_external_buffer
+{
+   uint32_t magic;
+   void *data;
+   unsigned stride;
+   unsigned size;
+   void (*destroy)(void *priv);
+   void *destroy_priv;
+};
+
 void gdi_sw_display( struct sw_winsys *winsys,
                      struct sw_displaytarget *dt,
                      HDC hDC );
