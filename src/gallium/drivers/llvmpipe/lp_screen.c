@@ -39,6 +39,7 @@
 #include "gallivm/lp_bld_type.h"
 #include "gallivm/lp_bld_nir.h"
 #include "gallivm/lp_bld_init.h"
+#include "gallivm/lp_bld_shared_cache.h"
 #include "util/disk_cache.h"
 #include "util/hex.h"
 #include "util/log.h"
@@ -809,6 +810,7 @@ llvmpipe_destroy_screen(struct pipe_screen *_screen)
    lp_context_destroy(&screen->llvm_context);
 
    disk_cache_destroy(screen->disk_shader_cache);
+   lp_shared_cache_destroy(screen->shared_shader_cache);
 
    glsl_type_singleton_decref();
 
@@ -998,9 +1000,11 @@ llvmpipe_screen_late_init(struct llvmpipe_screen *screen)
       goto out;
    }
 
-   lp_build_init(); /* get lp_native_vector_width initialised */
+   lp_init_env_options();
+   lp_build_init_native_width();
 
    lp_disk_cache_create(screen);
+   screen->shared_shader_cache = lp_shared_cache_create();
    screen->late_init_done = true;
 out:
    mtx_unlock(&screen->late_mutex);

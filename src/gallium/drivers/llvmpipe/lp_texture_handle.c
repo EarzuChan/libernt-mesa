@@ -28,6 +28,7 @@
 #include "gallivm/lp_bld_const.h"
 #include "gallivm/lp_bld_debug.h"
 #include "gallivm/lp_bld_nir.h"
+#include "gallivm/lp_bld_shared_cache.h"
 
 #include "nir.h"
 #include "nir_builder.h"
@@ -291,7 +292,7 @@ llvmpipe_sampler_matrix_destroy(struct llvmpipe_context *ctx)
 
    util_dynarray_fini(&matrix->gallivms);
 
-   if (matrix->context.ref)
+   if (lp_context_is_valid(&matrix->context))
       lp_context_destroy(&matrix->context);
 }
 
@@ -300,10 +301,35 @@ get_llvm_context(struct llvmpipe_context *ctx)
 {
    struct lp_sampler_matrix *matrix = &ctx->sampler_matrix;
 
-   if (!matrix->context.ref)
-      lp_context_create(&matrix->context);
+   if (!lp_context_is_valid(&matrix->context)) {
+      memset(&matrix->context, 0, sizeof(matrix->context));
+      matrix->context.transient = true;
+      matrix->context.owned = true;
+   }
 
    return &matrix->context;
+}
+
+static void *
+lp_tex_shared_lookup(struct llvmpipe_context *ctx,
+                     uint8_t cache_key[BLAKE3_KEY_LEN])
+{
+   struct llvmpipe_screen *screen = llvmpipe_screen(ctx->pipe.screen);
+   if (!screen->shared_shader_cache)
+      return NULL;
+   void *entries[LP_SHARED_CACHE_MAX_ENTRIES] = { 0 };
+   struct lp_shared_code *shared =
+      lp_shared_cache_lookup(screen->shared_shader_cache, LP_SHCACHE_STAGE_TEX,
+                             cache_key, 1, entries);
+   if (!shared)
+      return NULL;
+   struct gallivm_state *gallivm = gallivm_create_from_shared(shared);
+   if (!gallivm) {
+      lp_shared_code_destroy(shared);
+      return NULL;
+   }
+   util_dynarray_append(&ctx->sampler_matrix.gallivms, gallivm);
+   return entries[0];
 }
 
 static void *
@@ -312,13 +338,38 @@ compile_function(struct llvmpipe_context *ctx, struct gallivm_state *gallivm, LL
                  bool needs_caching,
                  uint8_t cache_key[BLAKE3_KEY_LEN])
 {
+   struct llvmpipe_screen *screen = llvmpipe_screen(ctx->pipe.screen);
+
    gallivm_verify_function(gallivm, function);
    gallivm_compile_module(gallivm);
 
    void *function_ptr = func_to_pointer(gallivm_jit_function(gallivm, function, func_name));
 
+   if (screen->shared_shader_cache && gallivm->cache &&
+       gallivm->cache->data && gallivm->cache->data_size && !gallivm->cache->dont_cache) {
+      const char *names[LP_SHARED_CACHE_MAX_ENTRIES] = { func_name };
+      if (lp_shared_cache_store(screen->shared_shader_cache, LP_SHCACHE_STAGE_TEX,
+                                cache_key, gallivm->cache->data, gallivm->cache->data_size, 1, names)) {
+         void *entries[LP_SHARED_CACHE_MAX_ENTRIES] = { 0 };
+         struct lp_shared_code *shared =
+            lp_shared_cache_lookup(screen->shared_shader_cache, LP_SHCACHE_STAGE_TEX,
+                                   cache_key, 1, entries);
+         if (shared && lp_shared_code_is_direct_exec(shared)) {
+            struct gallivm_state *shared_gvm = gallivm_create_from_shared(shared);
+            if (shared_gvm) {
+               if (needs_caching)
+                  lp_disk_cache_insert_shader(screen, gallivm->cache, cache_key);
+               gallivm_destroy(gallivm);
+               util_dynarray_append(&ctx->sampler_matrix.gallivms, shared_gvm);
+               return entries[0];
+            }
+         }
+         lp_shared_code_destroy(shared);
+      }
+   }
+
    if (needs_caching)
-      lp_disk_cache_insert_shader(llvmpipe_screen(ctx->pipe.screen), gallivm->cache, cache_key);
+      lp_disk_cache_insert_shader(screen, gallivm->cache, cache_key);
 
    gallivm_free_ir(gallivm);
 
@@ -381,6 +432,10 @@ compile_image_function(struct llvmpipe_context *ctx, struct lp_static_texture_st
    _mesa_blake3_update(&hash_ctx, &op, sizeof(op));
    _mesa_blake3_update(&hash_ctx, &ms, sizeof(ms));
    _mesa_blake3_final(&hash_ctx, cache_key);
+
+   void *shared_fn = lp_tex_shared_lookup(ctx, cache_key);
+   if (shared_fn)
+      return shared_fn;
 
    struct lp_cached_code cached = { 0 };
    lp_disk_cache_find_shader(llvmpipe_screen(ctx->pipe.screen), &cached, cache_key);
@@ -540,6 +595,10 @@ compile_sample_function(struct llvmpipe_context *ctx, struct lp_texture_handle_s
    _mesa_blake3_update(&hash_ctx, &sample_key, sizeof(sample_key));
    _mesa_blake3_final(&hash_ctx, cache_key);
 
+   void *shared_fn = lp_tex_shared_lookup(ctx, cache_key);
+   if (shared_fn)
+      return shared_fn;
+
    struct lp_cached_code cached = { 0 };
    lp_disk_cache_find_shader(llvmpipe_screen(ctx->pipe.screen), &cached, cache_key);
    bool needs_caching = !cached.data_size;
@@ -650,6 +709,10 @@ compile_size_function(struct llvmpipe_context *ctx, struct lp_texture_handle_sta
    _mesa_blake3_update(&hash_ctx, texture, sizeof(*texture));
    _mesa_blake3_update(&hash_ctx, &samples, sizeof(samples));
    _mesa_blake3_final(&hash_ctx, cache_key);
+
+   void *shared_fn = lp_tex_shared_lookup(ctx, cache_key);
+   if (shared_fn)
+      return shared_fn;
 
    struct lp_cached_code cached = { 0 };
    lp_disk_cache_find_shader(llvmpipe_screen(ctx->pipe.screen), &cached, cache_key);
@@ -877,6 +940,10 @@ compile_jit_sample_function(struct llvmpipe_context *ctx, uint32_t sample_key)
    _mesa_blake3_update(&hash_ctx, &sample_key, sizeof(sample_key));
    _mesa_blake3_final(&hash_ctx, cache_key);
 
+   void *shared_fn = lp_tex_shared_lookup(ctx, cache_key);
+   if (shared_fn)
+      return shared_fn;
+
    struct lp_cached_code cached = { 0 };
    lp_disk_cache_find_shader(llvmpipe_screen(ctx->pipe.screen), &cached, cache_key);
    bool needs_caching = !cached.data_size;
@@ -998,6 +1065,10 @@ compile_jit_fetch_function(struct llvmpipe_context *ctx, uint32_t sample_key)
    _mesa_blake3_update(&hash_ctx, &sample_key, sizeof(sample_key));
    _mesa_blake3_final(&hash_ctx, cache_key);
 
+   void *shared_fn = lp_tex_shared_lookup(ctx, cache_key);
+   if (shared_fn)
+      return shared_fn;
+
    struct lp_cached_code cached = { 0 };
    lp_disk_cache_find_shader(llvmpipe_screen(ctx->pipe.screen), &cached, cache_key);
    bool needs_caching = !cached.data_size;
@@ -1116,6 +1187,10 @@ compile_jit_size_function(struct llvmpipe_context *ctx, bool samples)
    _mesa_blake3_update(&hash_ctx, jit_size_function_base_hash, strlen(jit_size_function_base_hash));
    _mesa_blake3_update(&hash_ctx, &samples, sizeof(samples));
    _mesa_blake3_final(&hash_ctx, cache_key);
+
+   void *shared_fn = lp_tex_shared_lookup(ctx, cache_key);
+   if (shared_fn)
+      return shared_fn;
 
    struct lp_cached_code cached = { 0 };
    lp_disk_cache_find_shader(llvmpipe_screen(ctx->pipe.screen), &cached, cache_key);

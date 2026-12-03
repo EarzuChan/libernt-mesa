@@ -24,6 +24,10 @@ if(MESA_ZINK)
     list(APPEND _mesa_driconf_inputs
         "${PROJECT_SOURCE_DIR}/src/gallium/drivers/zink/00-zink-defaults.conf")
 endif()
+if(MESA_DOZEN)
+    list(APPEND _mesa_driconf_inputs
+        "${PROJECT_SOURCE_DIR}/src/microsoft/vulkan/00-dzn-defaults.conf")
+endif()
 mesa_generate(
     OUTPUT "${PROJECT_BINARY_DIR}/src/util/driconf_static.h"
     COMMAND
@@ -123,6 +127,9 @@ mesa_vk_entrypoints(src/vulkan/runtime vk_cmd_enqueue vk_cmd_enqueue)
 if(MESA_LAVAPIPE)
     mesa_vk_entrypoints(src/gallium/frontends/lavapipe lvp lvp)
 endif()
+if(MESA_DOZEN)
+    mesa_vk_entrypoints(src/microsoft/vulkan dzn dzn)
+endif()
 
 mesa_generate(
     OUTPUT
@@ -207,6 +214,8 @@ if(MESA_ARCH MATCHES "^arm64")
     set(_mesa_vulkan_cpu_family aarch64)
 elseif(MESA_ARCH STREQUAL "riscv64")
     set(_mesa_vulkan_cpu_family riscv64)
+elseif(MESA_ARCH STREQUAL "i386")
+    set(_mesa_vulkan_cpu_family x86)
 else()
     set(_mesa_vulkan_cpu_family x86_64)
 endif()
@@ -222,6 +231,38 @@ mesa_generate(
         "${PROJECT_SOURCE_DIR}/src/vulkan/vulkan_api.def.in"
         "${PROJECT_SOURCE_DIR}/bin/gen_vs_module_defs.py"
         "${Python3_EXECUTABLE}")
+
+if(MESA_DOZEN)
+set(_mesa_dzn "${PROJECT_SOURCE_DIR}/src/microsoft/vulkan")
+mesa_generate(
+    OUTPUT
+        "${PROJECT_BINARY_DIR}/src/microsoft/vulkan/dzn_drirc.c"
+        "${PROJECT_BINARY_DIR}/src/microsoft/vulkan/dzn_drirc.h"
+    COMMAND
+        "${Python3_EXECUTABLE}" "${_mesa_dzn}/dzn_drirc_gen.py"
+        --import-path "${PROJECT_SOURCE_DIR}/src/util"
+        --drirc-src "${PROJECT_BINARY_DIR}/src/microsoft/vulkan/dzn_drirc.c"
+        --drirc-hdr "${PROJECT_BINARY_DIR}/src/microsoft/vulkan/dzn_drirc.h"
+        --validate "${_mesa_dzn}/00-dzn-defaults.conf"
+    DEPENDS
+        "${_mesa_dzn}/dzn_drirc_gen.py"
+        "${_mesa_dzn}/00-dzn-defaults.conf"
+        "${PROJECT_SOURCE_DIR}/src/util/drirc_gen.py"
+        "${Python3_EXECUTABLE}")
+
+set(MESA_DOZEN_MANIFEST "${PROJECT_BINARY_DIR}/src/microsoft/vulkan/dzn_icd.json")
+mesa_generate(
+    OUTPUT "${MESA_DOZEN_MANIFEST}"
+    COMMAND
+        "${Python3_EXECUTABLE}" "${_mesa_vk_util}/vk_icd_gen.py"
+        --api-version 1.1 --xml "${_mesa_vk_xml}"
+        --sizeof-pointer "${CMAKE_SIZEOF_VOID_P}"
+        --icd-lib-path . --icd-filename vulkan_dzn.dll
+        --out "${MESA_DOZEN_MANIFEST}" --use-backslash
+    DEPENDS
+        "${_mesa_vk_util}/vk_icd_gen.py"
+        "${_mesa_vk_xml}" "${Python3_EXECUTABLE}")
+endif()
 
 if(MESA_LAVAPIPE)
 set(MESA_LAVAPIPE_MANIFEST "${PROJECT_BINARY_DIR}/src/gallium/targets/lavapipe/lvp_icd.json")

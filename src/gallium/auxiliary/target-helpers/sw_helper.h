@@ -20,10 +20,6 @@
 #include "d3d12/d3d12_public.h"
 #endif
 
-#ifdef GALLIUM_SOFTPIPE
-#include "softpipe/sp_public.h"
-#endif
-
 #ifdef GALLIUM_LLVMPIPE
 #include "llvmpipe/lp_public.h"
 #endif
@@ -51,11 +47,6 @@ sw_screen_create_named(struct sw_winsys *winsys, const struct pipe_screen_config
    }
 #endif
 
-#if defined(GALLIUM_SOFTPIPE)
-   if (screen == NULL && strcmp(driver, "softpipe") == 0)
-      screen = softpipe_create_screen(winsys);
-#endif
-
 #if defined(GALLIUM_ZINK)
    if (screen == NULL && strcmp(driver, "zink") == 0)
       screen = zink_create_screen(winsys, config);
@@ -80,9 +71,6 @@ sw_screen_create_vk(struct sw_winsys *winsys, const struct pipe_screen_config *c
 #endif
 #if defined(GALLIUM_LLVMPIPE)
       "llvmpipe",
-#endif
-#if defined(GALLIUM_SOFTPIPE)
-      sw_vk ? "" : "softpipe",
 #endif
    };
 

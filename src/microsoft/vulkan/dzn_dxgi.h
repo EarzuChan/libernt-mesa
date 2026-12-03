@@ -27,6 +27,10 @@
 #include <dxgi1_4.h>
 
 struct dzn_instance;
+struct dzn_physical_device_desc;
+
+bool
+dzn_adapter_is_allowed_on12(const struct dzn_physical_device_desc *desc);
 
 IDXGIFactory4 *
 dxgi_get_factory(bool debug);

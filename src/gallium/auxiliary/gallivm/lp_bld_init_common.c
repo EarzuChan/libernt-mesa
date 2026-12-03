@@ -25,6 +25,7 @@
  *
  **************************************************************************/
 
+#include "c11/threads.h"
 #include "util/u_debug.h"
 #include "util/u_cpu_detect.h"
 #include "lp_bld_debug.h"
@@ -79,8 +80,10 @@ lp_build_init_native_width(void)
    return lp_native_vector_width;
 }
 
-void
-lp_init_env_options(void)
+static once_flag lp_env_options_once = ONCE_FLAG_INIT;
+
+static void
+lp_init_env_options_once(void)
 {
    gallivm_debug = debug_get_option_gallivm_debug();
 
@@ -88,6 +91,12 @@ lp_init_env_options(void)
       gallivm_debug &= ~GALLIVM_DEBUG_SYMBOLS;
 
    gallivm_perf = debug_get_flags_option("GALLIVM_PERF", lp_bld_perf_flags, 0 );
+}
+
+void
+lp_init_env_options(void)
+{
+   call_once(&lp_env_options_once, lp_init_env_options_once);
 }
 
 unsigned

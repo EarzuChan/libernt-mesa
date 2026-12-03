@@ -427,6 +427,7 @@ struct draw_context
    void (*disk_cache_insert_shader)(void *cookie,
                                     struct lp_cached_code *cache,
                                     unsigned char ir_blake3_cache_key[BLAKE3_KEY_LEN]);
+   struct lp_shared_cache *shared_cache;
 
    void *driver_private;
 };

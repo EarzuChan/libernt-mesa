@@ -321,7 +321,7 @@ llvmpipe_create_context(struct pipe_screen *screen, void *priv,
    llvmpipe->context = lp_screen->llvm_context;
    llvmpipe->context.owned = false;
 
-   if (!llvmpipe->context.ref)
+   if (!lp_context_is_valid(&llvmpipe->context))
       goto fail;
 
    /*
@@ -336,6 +336,7 @@ llvmpipe_create_context(struct pipe_screen *screen, void *priv,
                                  lp_screen,
                                  lp_draw_disk_cache_find_shader,
                                  lp_draw_disk_cache_insert_shader);
+   draw_set_shared_cache(llvmpipe->draw, lp_screen->shared_shader_cache);
 
    draw_set_constant_buffer_stride(llvmpipe->draw,
                                    lp_get_constant_buffer_stride(screen));

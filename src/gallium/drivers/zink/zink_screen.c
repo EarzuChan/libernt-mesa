@@ -1740,6 +1740,42 @@ zink_get_cpu_device_type(const struct zink_screen *screen, uint32_t pdev_count,
    return -1;
 }
 
+static bool
+zink_pdev_is_disallowed_bridge_target(const struct zink_screen *screen,
+                                      VkPhysicalDevice pdev,
+                                      bool allow_cpu)
+{
+   VkPhysicalDeviceProperties base_props;
+
+   memset(&base_props, 0, sizeof(base_props));
+   VKSCR(GetPhysicalDeviceProperties)(pdev, &base_props);
+   if (!allow_cpu && base_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU)
+      return true;
+
+   if (screen->vk.GetPhysicalDeviceProperties2) {
+      VkPhysicalDeviceDriverProperties driver_props = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+      };
+      VkPhysicalDeviceProperties2 props2 = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+         .pNext = &driver_props,
+      };
+      VKSCR(GetPhysicalDeviceProperties2)(pdev, &props2);
+      if (driver_props.driverID == VK_DRIVER_ID_MESA_DOZEN)
+         return true;
+      if (!allow_cpu && driver_props.driverID == VK_DRIVER_ID_MESA_LLVMPIPE)
+         return true;
+   }
+
+   if (strstr(base_props.deviceName, "Dozen") != NULL ||
+       strstr(base_props.deviceName, "Direct3D12") != NULL)
+      return true;
+   if (!allow_cpu && strstr(base_props.deviceName, "llvmpipe") != NULL)
+      return true;
+
+   return false;
+}
+
 static int
 zink_match_adapter_luid(const struct zink_screen *screen, uint32_t pdev_count, const VkPhysicalDevice *pdevs, uint64_t adapter_luid)
 {
@@ -1752,6 +1788,9 @@ zink_match_adapter_luid(const struct zink_screen *screen, uint32_t pdev_count, c
    };
 
    for (uint32_t i = 0; i < pdev_count; ++i) {
+      if (zink_pdev_is_disallowed_bridge_target(screen, pdevs[i], false))
+         continue;
+
       VKSCR(GetPhysicalDeviceProperties2)(pdevs[i], &props);
 
       if (!memcmp(props11.deviceLUID, &adapter_luid, sizeof(adapter_luid)))
@@ -1763,70 +1802,69 @@ zink_match_adapter_luid(const struct zink_screen *screen, uint32_t pdev_count, c
    return -1;
 }
 
+static int
+zink_get_hardware_device(const struct zink_screen *screen, uint32_t pdev_count,
+                         const VkPhysicalDevice *pdevs)
+{
+   for (uint32_t i = 0; i < pdev_count; ++i) {
+      if (!zink_pdev_is_disallowed_bridge_target(screen, pdevs[i], false))
+         return i;
+   }
+   return -1;
+}
+
 static void
 choose_pdev(struct zink_screen *screen, int64_t dev_major, int64_t dev_minor, uint64_t adapter_luid)
 {
    bool cpu = debug_get_bool_option("LIBGL_ALWAYS_SOFTWARE", false) ||
               debug_get_bool_option("D3D_ALWAYS_SOFTWARE", false);
-
-   if (cpu || zink_picks_device(dev_major, adapter_luid)) {
-      uint32_t pdev_count;
-      int idx;
-      VkPhysicalDevice *pdevs;
-      VkResult result = VKSCR(EnumeratePhysicalDevices)(screen->instance, &pdev_count, NULL);
-      if (result != VK_SUCCESS) {
-         if (!screen->driver_name_is_inferred)
-            mesa_loge("ZINK: vkEnumeratePhysicalDevices failed (%s)", vk_Result_to_str(result));
-         return;
-      }
-
-      if (!pdev_count)
-         return;
-
-      pdevs = malloc(sizeof(*pdevs) * pdev_count);
-      if (!pdevs) {
-         if (!screen->driver_name_is_inferred)
-            mesa_loge("ZINK: failed to allocate pdevs!");
-         return;
-      }
-      result = VKSCR(EnumeratePhysicalDevices)(screen->instance, &pdev_count, pdevs);
-      assert(result == VK_SUCCESS);
-      assert(pdev_count > 0);
-
-      if (adapter_luid)
-         idx = zink_match_adapter_luid(screen, pdev_count, pdevs, adapter_luid);
-      else if (cpu)
-         idx = zink_get_cpu_device_type(screen, pdev_count, pdevs);
-      else
-         idx = zink_get_display_device(screen, pdev_count, pdevs, dev_major,
-                                       dev_minor);
-
-      if (idx != -1)
-         /* valid cpu device */
-         screen->pdev = pdevs[idx];
-
-      free(pdevs);
-
-      if (idx == -1)
-         return;
-
-   } else {
-      VkPhysicalDevice pdev;
-      unsigned pdev_count = 1;
-      VkResult result = VKSCR(EnumeratePhysicalDevices)(screen->instance, &pdev_count, &pdev);
-      if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
-         if (!screen->driver_name_is_inferred)
-            mesa_loge("ZINK: vkEnumeratePhysicalDevices failed (%s)", vk_Result_to_str(result));
-         return;
-      }
-      if (!pdev_count)
-         return;
-      screen->pdev = pdev;
+   uint32_t pdev_count = 0;
+   int idx = -1;
+   VkPhysicalDevice *pdevs;
+   VkResult result = VKSCR(EnumeratePhysicalDevices)(screen->instance, &pdev_count, NULL);
+   if (result != VK_SUCCESS) {
+      if (!screen->driver_name_is_inferred)
+         mesa_loge("ZINK: vkEnumeratePhysicalDevices failed (%s)", vk_Result_to_str(result));
+      return;
    }
+
+   if (!pdev_count)
+      return;
+
+   pdevs = malloc(sizeof(*pdevs) * pdev_count);
+   if (!pdevs) {
+      if (!screen->driver_name_is_inferred)
+         mesa_loge("ZINK: failed to allocate pdevs!");
+      return;
+   }
+   result = VKSCR(EnumeratePhysicalDevices)(screen->instance, &pdev_count, pdevs);
+   if ((result != VK_SUCCESS && result != VK_INCOMPLETE) || !pdev_count) {
+      free(pdevs);
+      return;
+   }
+
+   if (adapter_luid)
+      idx = zink_match_adapter_luid(screen, pdev_count, pdevs, adapter_luid);
+   else if (cpu)
+      idx = zink_get_cpu_device_type(screen, pdev_count, pdevs);
+   else if (zink_picks_device(dev_major, adapter_luid))
+      idx = zink_get_display_device(screen, pdev_count, pdevs, dev_major,
+                                    dev_minor);
+   else
+      idx = zink_get_hardware_device(screen, pdev_count, pdevs);
+
+   if (idx != -1)
+      screen->pdev = pdevs[idx];
+
+   free(pdevs);
+
+   if (idx == -1)
+      return;
+
    VKSCR(GetPhysicalDeviceProperties)(screen->pdev, &screen->info.props);
 
-   /* allow software rendering only if forced by the user */
-   if (((!cpu || screen->driver_name_is_inferred) && screen->info.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU)) {
+   if (zink_pdev_is_disallowed_bridge_target(screen, screen->pdev,
+                                             cpu && !screen->driver_name_is_inferred)) {
       screen->pdev = VK_NULL_HANDLE;
       return;
    }

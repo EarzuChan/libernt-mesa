@@ -36,6 +36,7 @@
 #include "lp_bld_coro.h"
 #include "lp_bld_printf.h"
 #include "lp_bld_passmgr.h"
+#include "lp_bld_shared_cache.h"
 
 #include <llvm/Config/llvm-config.h>
 #include <llvm-c/Analysis.h>
@@ -93,8 +94,10 @@ gallivm_free_ir(struct gallivm_state *gallivm)
       /* This will already destroy any associated module.
        *Destroy the execution engine later if we need to keep debug info around.
        */
-      if (!(gallivm_debug & GALLIVM_DEBUG_SYMBOLS))
+      if (!(gallivm_debug & GALLIVM_DEBUG_SYMBOLS)) {
          LLVMDisposeExecutionEngine(gallivm->engine);
+         gallivm->engine = NULL;
+      }
    } else if (gallivm->module) {
       LLVMDisposeModule(gallivm->module);
    }
@@ -116,16 +119,20 @@ gallivm_free_ir(struct gallivm_state *gallivm)
    if (gallivm->di_builder)
       LLVMDisposeDIBuilder(gallivm->di_builder);
 
-   /* The LLVMContext should be owned by the parent of gallivm. */
+   if (gallivm->owns_context && gallivm->context && !gallivm->engine) {
+      LLVMContextDispose(gallivm->context);
+      gallivm->owns_context = false;
+   }
 
-   gallivm->engine = NULL;
    gallivm->target = NULL;
    gallivm->module = NULL;
    gallivm->module_name = NULL;
    gallivm->file_name = NULL;
    gallivm->passmgr = NULL;
-   gallivm->context = NULL;
+   if (!gallivm->owns_context)
+      gallivm->context = NULL;
    gallivm->builder = NULL;
+   gallivm->di_builder = NULL;
    gallivm->cache = NULL;
 }
 
@@ -216,7 +223,13 @@ init_gallivm_state(struct gallivm_state *gallivm, const char *name,
    if (!lp_build_init())
       return false;
 
-   gallivm->context = context->ref;
+   if (context->transient) {
+      gallivm->context = LLVMContextCreate();
+      gallivm->owns_context = (gallivm->context != NULL);
+   } else {
+      gallivm->context = context->ref;
+      gallivm->owns_context = false;
+   }
    gallivm->context_mutex = context->mutex;
    gallivm->cache = cache;
    if (!gallivm->context)
@@ -352,6 +365,16 @@ gallivm_create(const char *name, lp_context_ref *context,
 }
 
 
+struct gallivm_state *
+gallivm_create_from_shared(struct lp_shared_code *shared_code)
+{
+   struct gallivm_state *gallivm = CALLOC_STRUCT(gallivm_state);
+   if (!gallivm)
+      return NULL;
+   gallivm->shared_code = shared_code;
+   return gallivm;
+}
+
 /**
  * Destroy a gallivm_state object.
  */
@@ -361,9 +384,25 @@ gallivm_create(const char *name, lp_context_ref *context,
 void
 gallivm_destroy_locked(struct gallivm_state *gallivm)
 {
+   if (!gallivm)
+      return;
+   if (gallivm->shared_code) {
+      lp_shared_code_destroy(gallivm->shared_code);
+      gallivm->shared_code = NULL;
+      FREE(gallivm);
+      return;
+   }
+
    gallivm_free_ir(gallivm);
-   if (gallivm->engine)
+   if (gallivm->engine) {
       LLVMDisposeExecutionEngine(gallivm->engine);
+      gallivm->engine = NULL;
+   }
+   if (gallivm->owns_context && gallivm->context) {
+      LLVMContextDispose(gallivm->context);
+      gallivm->context = NULL;
+      gallivm->owns_context = false;
+   }
    gallivm_free_code(gallivm);
 
    FREE(gallivm);
@@ -372,6 +411,8 @@ gallivm_destroy_locked(struct gallivm_state *gallivm)
 void
 gallivm_destroy(struct gallivm_state *gallivm)
 {
+   if (!gallivm)
+      return;
    /* Serialize LLVMContext teardown against concurrent compiles. */
    simple_mtx_t *mutex = gallivm->context_mutex;
    if (mutex)

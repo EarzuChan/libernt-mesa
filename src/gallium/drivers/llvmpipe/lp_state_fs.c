@@ -75,6 +75,7 @@
 #include "gallivm/lp_bld_const.h"
 #include "gallivm/lp_bld_conv.h"
 #include "gallivm/lp_bld_init.h"
+#include "gallivm/lp_bld_shared_cache.h"
 #include "gallivm/lp_bld_intr.h"
 #include "gallivm/lp_bld_logic.h"
 #include "gallivm/lp_bld_tgsi.h"
@@ -3860,27 +3861,14 @@ generate_variant(struct llvmpipe_context *lp,
    struct llvmpipe_screen *screen = llvmpipe_screen(lp->pipe.screen);
    struct lp_cached_code cached = { 0 };
    unsigned char ir_blake3_cache_key[BLAKE3_KEY_LEN];
+   bool have_ir_key = false;
    bool needs_caching = false;
    if (shader->base.ir.nir) {
       lp_fs_get_ir_cache_key(variant, ir_blake3_cache_key);
-
-      lp_disk_cache_find_shader(screen, &cached, ir_blake3_cache_key);
-      if (!cached.data_size)
-         needs_caching = true;
+      have_ir_key = true;
    }
 
    struct lp_fragment_shader_variant_jit jit = { 0 };
-
-   char module_name[64];
-   snprintf(module_name, sizeof(module_name), "fs%u_variant%u",
-            shader->no, shader->variants_created);
-   variant->gallivm = gallivm_create(module_name, &lp->context, &cached);
-   if (!variant->gallivm) {
-      FREE(variant);
-      return NULL;
-   }
-
-   variant->no = shader->variants_created++;
 
    /*
     * Determine whether we are touching all channels in the color buffer.
@@ -3990,6 +3978,73 @@ generate_variant(struct llvmpipe_context *lp,
 
    llvmpipe_fs_variant_fastpath(variant);
 
+   if (linear_pipeline && fullcolormask &&
+       !key->alpha.enabled && !key->blend.alpha_to_coverage) {
+      llvmpipe_fs_variant_linear_fastpath(variant);
+   }
+
+   const bool need_edge = (variant->jit_function[RAST_EDGE_TEST] == NULL);
+   const bool need_whole = (variant->jit_function[RAST_WHOLE] == NULL && variant->opaque);
+   const bool need_linear = (linear_pipeline && variant->jit_linear == NULL &&
+                             (shader->kind == LP_FS_KIND_BLIT_RGBA ||
+                              shader->kind == LP_FS_KIND_BLIT_RGB1 ||
+                              shader->kind == LP_FS_KIND_LLVM_LINEAR));
+
+   if (!need_edge && !need_whole && !need_linear) {
+      if (!variant->jit_function[RAST_WHOLE])
+         variant->jit_function[RAST_WHOLE] = variant->jit_function[RAST_EDGE_TEST];
+      if (linear_pipeline)
+         lp_linear_check_variant(variant, &jit);
+      variant->no = shader->variants_created++;
+      return variant;
+   }
+
+   if (have_ir_key && screen->shared_shader_cache) {
+      void *entries[LP_SHARED_CACHE_MAX_ENTRIES] = { 0 };
+      struct lp_shared_code *shared =
+         lp_shared_cache_lookup(screen->shared_shader_cache, LP_SHCACHE_STAGE_FS,
+                                ir_blake3_cache_key, 3, entries);
+      if (shared &&
+          (!need_edge || entries[0]) &&
+          (!need_whole || entries[1]) &&
+          (!need_linear || entries[2])) {
+         variant->gallivm = gallivm_create_from_shared(shared);
+         if (variant->gallivm) {
+            if (need_edge)
+               variant->jit_function[RAST_EDGE_TEST] = (lp_jit_frag_func)entries[0];
+            if (need_whole)
+               variant->jit_function[RAST_WHOLE] = (lp_jit_frag_func)entries[1];
+            else if (!variant->jit_function[RAST_WHOLE])
+               variant->jit_function[RAST_WHOLE] = variant->jit_function[RAST_EDGE_TEST];
+            if (linear_pipeline) {
+               if (need_linear)
+                  variant->jit_linear_llvm = (lp_jit_linear_llvm_func)entries[2];
+               lp_linear_check_variant(variant, &jit);
+            }
+            variant->no = shader->variants_created++;
+            return variant;
+         }
+      }
+      lp_shared_code_destroy(shared);
+   }
+
+   if (have_ir_key) {
+      lp_disk_cache_find_shader(screen, &cached, ir_blake3_cache_key);
+      if (!cached.data_size)
+         needs_caching = true;
+   }
+
+   char module_name[64];
+   snprintf(module_name, sizeof(module_name), "fs%u_variant%u",
+            shader->no, shader->variants_created);
+   variant->gallivm = gallivm_create(module_name, &lp->context, &cached);
+   if (!variant->gallivm) {
+      FREE(variant);
+      return NULL;
+   }
+
+   variant->no = shader->variants_created++;
+
    lp_jit_init_types(variant->gallivm, &jit);
 
    if (variant->jit_function[RAST_EDGE_TEST] == NULL)
@@ -4003,21 +4058,6 @@ generate_variant(struct llvmpipe_context *lp,
    }
 
    if (linear_pipeline) {
-      /* Currently keeping both the old fastpaths and new linear path
-       * active.  The older code is still somewhat faster for the cases
-       * it covers.
-       *
-       * XXX: consider restricting this to aero-mode only.
-       */
-      if (fullcolormask &&
-          !key->alpha.enabled &&
-          !key->blend.alpha_to_coverage) {
-         llvmpipe_fs_variant_linear_fastpath(variant);
-      }
-
-      /* If the original fastpath doesn't cover this variant, try the new
-       * code:
-       */
       if (variant->jit_linear == NULL) {
          if (shader->kind == LP_FS_KIND_BLIT_RGBA ||
              shader->kind == LP_FS_KIND_BLIT_RGB1 ||
@@ -4076,6 +4116,45 @@ generate_variant(struct llvmpipe_context *lp,
        * code to determine active inputs.
        */
       lp_linear_check_variant(variant, &jit);
+   }
+
+   if (have_ir_key && screen->shared_shader_cache &&
+       cached.data && cached.data_size && !cached.dont_cache) {
+      const char *names[LP_SHARED_CACHE_MAX_ENTRIES] = {
+         jit.function[RAST_EDGE_TEST] ? jit.function_name[RAST_EDGE_TEST] : NULL,
+         jit.function[RAST_WHOLE] ? jit.function_name[RAST_WHOLE] : NULL,
+         jit.linear_function ? jit.linear_function_name : NULL,
+         NULL
+      };
+      if (lp_shared_cache_store(screen->shared_shader_cache, LP_SHCACHE_STAGE_FS,
+                                ir_blake3_cache_key, cached.data, cached.data_size, 3, names)) {
+         void *entries[LP_SHARED_CACHE_MAX_ENTRIES] = { 0 };
+         struct lp_shared_code *shared =
+            lp_shared_cache_lookup(screen->shared_shader_cache, LP_SHCACHE_STAGE_FS,
+                                   ir_blake3_cache_key, 3, entries);
+         if (shared && lp_shared_code_is_direct_exec(shared)) {
+            struct gallivm_state *shared_gvm = gallivm_create_from_shared(shared);
+            if (shared_gvm) {
+               if (needs_caching)
+                  lp_disk_cache_insert_shader(screen, &cached, ir_blake3_cache_key);
+               FREE(jit.function_name[RAST_EDGE_TEST]);
+               FREE(jit.function_name[RAST_WHOLE]);
+               FREE(jit.linear_function_name);
+               gallivm_destroy_locked(variant->gallivm);
+               variant->gallivm = shared_gvm;
+               if (entries[0])
+                  variant->jit_function[RAST_EDGE_TEST] = (lp_jit_frag_func)entries[0];
+               if (entries[1])
+                  variant->jit_function[RAST_WHOLE] = (lp_jit_frag_func)entries[1];
+               else if (!variant->opaque && entries[0])
+                  variant->jit_function[RAST_WHOLE] = variant->jit_function[RAST_EDGE_TEST];
+               if (entries[2])
+                  variant->jit_linear_llvm = (lp_jit_linear_llvm_func)entries[2];
+               return variant;
+            }
+         }
+         lp_shared_code_destroy(shared);
+      }
    }
 
    if (needs_caching) {

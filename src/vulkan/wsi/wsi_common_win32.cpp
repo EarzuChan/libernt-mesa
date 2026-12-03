@@ -181,7 +181,7 @@ wsi_vk_kmt_init_once(void)
       if (!found &&
           D3DKMTQueryAdapterInfo(&query) >= 0 &&
           adapter_type.SoftwareDevice &&
-          adapter_type.DisplaySupported) {
+          adapter_type.RenderSupported) {
          chosen = infos[i];
          found = true;
       } else {

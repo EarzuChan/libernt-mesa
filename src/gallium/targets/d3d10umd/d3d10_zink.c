@@ -6,6 +6,8 @@
  */
 
 #include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
 
 #include <windows.h>
 #include "winddk_compat.h"
@@ -16,6 +18,61 @@
 #include "target-helpers/inline_debug_helper.h"
 #include "zink/zink_public.h"
 #include "Resource.h"
+
+static bool
+d3d10_zink_resolve_hardware_luid(D3DKMT_HANDLE hAdapter, uint64_t *luid_out)
+{
+   D3DKMT_ADAPTERTYPE adapter_type;
+   D3DKMT_QUERYADAPTERINFO query;
+   GUID target_guid;
+   D3DKMT_ENUMADAPTERS2 enum_adapters;
+   D3DKMT_ADAPTERINFO infos[16];
+
+   *luid_out = 0;
+   if (!hAdapter)
+      return false;
+
+   memset(&adapter_type, 0, sizeof(adapter_type));
+   memset(&query, 0, sizeof(query));
+   query.hAdapter = hAdapter;
+   query.Type = KMTQAITYPE_ADAPTERTYPE;
+   query.pPrivateDriverData = &adapter_type;
+   query.PrivateDriverDataSize = sizeof(adapter_type);
+   if (D3DKMTQueryAdapterInfo(&query) < 0 ||
+       adapter_type.SoftwareDevice || !adapter_type.RenderSupported)
+      return false;
+
+   memset(&target_guid, 0, sizeof(target_guid));
+   query.Type = KMTQAITYPE_ADAPTERGUID;
+   query.pPrivateDriverData = &target_guid;
+   query.PrivateDriverDataSize = sizeof(target_guid);
+   if (D3DKMTQueryAdapterInfo(&query) < 0)
+      return true;
+
+   memset(&enum_adapters, 0, sizeof(enum_adapters));
+   memset(infos, 0, sizeof(infos));
+   enum_adapters.NumAdapters = sizeof(infos) / sizeof(infos[0]);
+   enum_adapters.pAdapters = infos;
+   if (D3DKMTEnumAdapters2(&enum_adapters) >= 0) {
+      for (ULONG i = 0; i < enum_adapters.NumAdapters && i < sizeof(infos) / sizeof(infos[0]); ++i) {
+         GUID guid;
+         memset(&guid, 0, sizeof(guid));
+         query.hAdapter = infos[i].hAdapter;
+         query.Type = KMTQAITYPE_ADAPTERGUID;
+         query.pPrivateDriverData = &guid;
+         query.PrivateDriverDataSize = sizeof(guid);
+         if (*luid_out == 0 &&
+             D3DKMTQueryAdapterInfo(&query) >= 0 &&
+             memcmp(&guid, &target_guid, sizeof(guid)) == 0) {
+            memcpy(luid_out, &infos[i].AdapterLuid, sizeof(*luid_out));
+         }
+         D3DKMT_CLOSEADAPTER close_arg = { infos[i].hAdapter };
+         (void)D3DKMTCloseAdapter(&close_arg);
+      }
+   }
+
+   return true;
+}
 
 struct pipe_screen *
 d3d10_create_screen(void *adapter, void *device, const void *callbacks);
@@ -57,12 +114,16 @@ struct pipe_screen *
 d3d10_create_screen(void *adapter, void *device, const void *callbacks)
 {
    struct pipe_screen *screen;
+   D3DKMT_HANDLE hAdapter = (D3DKMT_HANDLE)(ULONG_PTR)adapter;
+   uint64_t luid64 = 0;
 
-   (void)adapter;
    (void)device;
    (void)callbacks;
 
-   screen = zink_create_screen(NULL, NULL);
+   if (hAdapter && !d3d10_zink_resolve_hardware_luid(hAdapter, &luid64))
+      return NULL;
+
+   screen = luid64 ? zink_win32_create_screen(luid64) : zink_create_screen(NULL, NULL);
    if (!screen)
       return NULL;
    return debug_screen_wrap(screen);
@@ -71,7 +132,13 @@ d3d10_create_screen(void *adapter, void *device, const void *callbacks)
 UINT
 d3d10_get_pipeline_support_caps(void)
 {
+#ifdef HAVE_VKD3D_SHADER
+   return D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0) |
+          D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_1) |
+          D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_11_0);
+#else
    return D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0);
+#endif
 }
 
 void *

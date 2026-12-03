@@ -98,6 +98,7 @@ add_library(d3d10zink SHARED EXCLUDE_FROM_ALL
     "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/Resource.cpp"
     "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/Shader.cpp"
     "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/ShaderDump.cpp"
+    "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/ShaderNIR.cpp"
     "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/ShaderParse.c"
     "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/ShaderTGSI.c"
     "${PROJECT_SOURCE_DIR}/src/gallium/targets/d3d10umd/d3d10_zink.c"
@@ -117,6 +118,7 @@ target_include_directories(d3d10zink PRIVATE
     "${PROJECT_SOURCE_DIR}/src/compiler"
     "${PROJECT_BINARY_DIR}/src/compiler/nir"
     "${PROJECT_SOURCE_DIR}/src/compiler/nir"
+    "${PROJECT_SOURCE_DIR}/src/compiler/spirv"
     "${PROJECT_SOURCE_DIR}/src/gallium/include"
     "${PROJECT_BINARY_DIR}/src/gallium/auxiliary"
     "${PROJECT_SOURCE_DIR}/src/gallium/auxiliary"
@@ -124,8 +126,11 @@ target_include_directories(d3d10zink PRIVATE
     "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd"
     "${PROJECT_BINARY_DIR}/src/gallium/drivers"
     "${PROJECT_SOURCE_DIR}/src/gallium/drivers"
+    "${MESA_LIBERNT_SOURCE_DIR}/sdk/lib/3rdparty/vkd3d/include"
     "${MESA_LIBERNT_INCLUDE_DIR}")
+target_compile_definitions(d3d10zink PRIVATE HAVE_VKD3D_SHADER=1)
 target_compile_options(d3d10zink PRIVATE
+    "-idirafter${MESA_LIBERNT_SOURCE_DIR}/sdk/include/psdk"
     "$<$<COMPILE_LANGUAGE:C>:-DXXH_FORCE_ALIGN_CHECK=0>"
     "$<$<COMPILE_LANGUAGE:C>:-DXXH_FORCE_MEMORY_ACCESS=0>")
 target_link_libraries(d3d10zink PRIVATE
@@ -144,7 +149,23 @@ target_link_libraries(d3d10zink PRIVATE
     mesa_util_c11
     vtn
     xmlconfig
+    "${MESA_LIBERNT_BUILD_DIR}/sdk/lib/3rdparty/vkd3d/libvkd3d_shader_core.a")
+if(MESA_V3D)
+    target_link_libraries(d3d10zink PRIVATE
+        "${MESA_LIBERNT_BUILD_DIR}/sdk/lib/3rdparty/zlib/libzlib.a")
+endif()
+if(MESA_PROFILE STREQUAL "i386" OR MESA_PROFILE STREQUAL "amd64" OR MESA_PROFILE STREQUAL "llvm-amd64")
+    target_link_libraries(d3d10zink PRIVATE
+        mesa_util_clflush
+        mesa_util_clflushopt
+        mesa_sse41)
+endif()
+target_link_libraries(d3d10zink PRIVATE
+    "-static-libgcc"
+    "-static-libstdc++"
+    "-pthread"
     ${MESA_LINK_LIBM}
+    "-lntdll"
     "-lkernel32"
     "-luser32"
     "-lgdi32"

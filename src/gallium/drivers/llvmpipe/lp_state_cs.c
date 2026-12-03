@@ -36,6 +36,7 @@
 #include "gallivm/lp_bld_coro.h"
 #include "gallivm/lp_bld_nir.h"
 #include "gallivm/lp_bld_jit_sample.h"
+#include "gallivm/lp_bld_shared_cache.h"
 #include "lp_state_cs.h"
 #include "lp_context.h"
 #include "lp_setup_context.h"
@@ -1350,6 +1351,23 @@ generate_variant(struct llvmpipe_context *lp,
 
    lp_cs_get_ir_cache_key(variant, ir_blake3_cache_key);
 
+   if (screen->shared_shader_cache) {
+      void *entries[LP_SHARED_CACHE_MAX_ENTRIES] = { 0 };
+      struct lp_shared_code *shared =
+         lp_shared_cache_lookup(screen->shared_shader_cache, LP_SHCACHE_STAGE_CS,
+                                ir_blake3_cache_key, 1, entries);
+      if (shared) {
+         variant->gallivm = gallivm_create_from_shared(shared);
+         if (variant->gallivm) {
+            variant->stage = shader->base.ir.nir->info.stage;
+            variant->no = shader->variants_created++;
+            variant->jit_function = (lp_jit_cs_func)entries[0];
+            return variant;
+         }
+         lp_shared_code_destroy(shared);
+      }
+   }
+
    lp_disk_cache_find_shader(screen, &cached, ir_blake3_cache_key);
    if (!cached.data_size)
       needs_caching = true;
@@ -1396,6 +1414,30 @@ generate_variant(struct llvmpipe_context *lp,
 
    variant->jit_function = (lp_jit_cs_func)
       gallivm_jit_function(variant->gallivm, jit.function, jit.function_name);
+
+   if (screen->shared_shader_cache && cached.data && cached.data_size && !cached.dont_cache) {
+      const char *names[LP_SHARED_CACHE_MAX_ENTRIES] = { jit.function_name };
+      if (lp_shared_cache_store(screen->shared_shader_cache, LP_SHCACHE_STAGE_CS,
+                                ir_blake3_cache_key, cached.data, cached.data_size, 1, names)) {
+         void *entries[LP_SHARED_CACHE_MAX_ENTRIES] = { 0 };
+         struct lp_shared_code *shared =
+            lp_shared_cache_lookup(screen->shared_shader_cache, LP_SHCACHE_STAGE_CS,
+                                   ir_blake3_cache_key, 1, entries);
+         if (shared && lp_shared_code_is_direct_exec(shared)) {
+            struct gallivm_state *shared_gvm = gallivm_create_from_shared(shared);
+            if (shared_gvm) {
+               if (needs_caching)
+                  lp_disk_cache_insert_shader(screen, &cached, ir_blake3_cache_key);
+               FREE(jit.function_name);
+               gallivm_destroy_locked(variant->gallivm);
+               variant->gallivm = shared_gvm;
+               variant->jit_function = (lp_jit_cs_func)entries[0];
+               return variant;
+            }
+         }
+         lp_shared_code_destroy(shared);
+      }
+   }
 
    if (needs_caching) {
       lp_disk_cache_insert_shader(screen, &cached, ir_blake3_cache_key);

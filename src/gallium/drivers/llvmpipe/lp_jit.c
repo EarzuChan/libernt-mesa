@@ -238,7 +238,9 @@ lp_jit_screen_cleanup(struct llvmpipe_screen *screen)
 bool
 lp_jit_screen_init(struct llvmpipe_screen *screen)
 {
-   return lp_build_init();
+   (void)screen;
+   lp_init_env_options();
+   return lp_build_init_native_width() != 0;
 }
 
 

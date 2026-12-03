@@ -48,6 +48,7 @@
 #include "gallivm/lp_bld_printf.h"
 #include "gallivm/lp_bld_intr.h"
 #include "gallivm/lp_bld_init.h"
+#include "gallivm/lp_bld_shared_cache.h"
 #include "gallivm/lp_bld_type.h"
 #include "gallivm/lp_bld_pack.h"
 #include "gallivm/lp_bld_format.h"
@@ -403,7 +404,8 @@ draw_llvm_create(struct draw_context *draw, lp_context_ref *context)
 {
    struct draw_llvm *llvm;
 
-   if (!lp_build_init())
+   lp_init_env_options();
+   if (!lp_build_init_native_width())
       return NULL;
 
    llvm = CALLOC_STRUCT(draw_llvm);
@@ -416,10 +418,10 @@ draw_llvm_create(struct draw_context *draw, lp_context_ref *context)
       llvm->context = *context;
       llvm->context.owned = false;
    }
-   if (!llvm->context.ref) {
+   if (!lp_context_is_valid(&llvm->context)) {
       lp_context_create(&llvm->context);
    }
-   if (!llvm->context.ref)
+   if (!lp_context_is_valid(&llvm->context))
       goto fail;
 
    const struct util_shader_variant_cache_options vs_opts = {
@@ -528,18 +530,39 @@ draw_llvm_create_variant(struct draw_llvm *llvm,
    snprintf(module_name, sizeof(module_name), "draw_llvm_vs_variant%u",
             variant->shader->variants_created);
 
-   if (shader->base.state.ir.nir && llvm->draw->disk_cache_cookie) {
+   bool have_ir_key = false;
+   if (shader->base.state.ir.nir &&
+       (llvm->draw->disk_cache_cookie || llvm->draw->shared_cache)) {
       draw_get_ir_cache_key(shader->base.state.ir.nir,
                             key,
                             shader->variant_key_size,
                             num_inputs,
                             ir_blake3_cache_key);
+      have_ir_key = true;
 
-      llvm->draw->disk_cache_find_shader(llvm->draw->disk_cache_cookie,
-                                         &cached,
-                                         ir_blake3_cache_key);
-      if (!cached.data_size)
-         needs_caching = true;
+      if (llvm->draw->shared_cache) {
+         void *entries[LP_SHARED_CACHE_MAX_ENTRIES] = { 0 };
+         struct lp_shared_code *shared =
+            lp_shared_cache_lookup(llvm->draw->shared_cache, LP_SHCACHE_STAGE_VS,
+                                   ir_blake3_cache_key, 1, entries);
+         if (shared) {
+            variant->gallivm = gallivm_create_from_shared(shared);
+            if (variant->gallivm) {
+               variant->jit_func = (draw_jit_vert_func)entries[0];
+               shader->variants_created++;
+               return variant;
+            }
+            lp_shared_code_destroy(shared);
+         }
+      }
+
+      if (llvm->draw->disk_cache_cookie) {
+         llvm->draw->disk_cache_find_shader(llvm->draw->disk_cache_cookie,
+                                            &cached,
+                                            ir_blake3_cache_key);
+         if (!cached.data_size)
+            needs_caching = true;
+      }
    }
    variant->gallivm = gallivm_create(module_name, &llvm->context, &cached);
 
@@ -562,6 +585,31 @@ draw_llvm_create_variant(struct draw_llvm *llvm,
 
    variant->jit_func = (draw_jit_vert_func)
          gallivm_jit_function(variant->gallivm, variant->function, variant->function_name);
+
+   if (have_ir_key && llvm->draw->shared_cache && cached.data && cached.data_size && !cached.dont_cache) {
+      const char *names[LP_SHARED_CACHE_MAX_ENTRIES] = { variant->function_name };
+      if (lp_shared_cache_store(llvm->draw->shared_cache, LP_SHCACHE_STAGE_VS,
+                                ir_blake3_cache_key, cached.data, cached.data_size, 1, names)) {
+         void *entries[LP_SHARED_CACHE_MAX_ENTRIES] = { 0 };
+         struct lp_shared_code *shared =
+            lp_shared_cache_lookup(llvm->draw->shared_cache, LP_SHCACHE_STAGE_VS,
+                                   ir_blake3_cache_key, 1, entries);
+         if (shared && lp_shared_code_is_direct_exec(shared)) {
+            struct gallivm_state *shared_gvm = gallivm_create_from_shared(shared);
+            if (shared_gvm) {
+               if (needs_caching)
+                  llvm->draw->disk_cache_insert_shader(llvm->draw->disk_cache_cookie,
+                                                       &cached, ir_blake3_cache_key);
+               gallivm_destroy_locked(variant->gallivm);
+               variant->gallivm = shared_gvm;
+               variant->jit_func = (draw_jit_vert_func)entries[0];
+               shader->variants_created++;
+               return variant;
+            }
+         }
+         lp_shared_code_destroy(shared);
+      }
+   }
 
    if (needs_caching)
       llvm->draw->disk_cache_insert_shader(llvm->draw->disk_cache_cookie,
@@ -2572,18 +2620,39 @@ draw_gs_llvm_create_variant(struct draw_llvm *llvm,
 
    memcpy(&variant->key, key, shader->variant_key_size);
 
-   if (shader->base.state.ir.nir && llvm->draw->disk_cache_cookie) {
+   bool have_ir_key = false;
+   if (shader->base.state.ir.nir &&
+       (llvm->draw->disk_cache_cookie || llvm->draw->shared_cache)) {
       draw_get_ir_cache_key(shader->base.state.ir.nir,
                             key,
                             shader->variant_key_size,
                             num_outputs,
                             ir_blake3_cache_key);
+      have_ir_key = true;
 
-      llvm->draw->disk_cache_find_shader(llvm->draw->disk_cache_cookie,
-                                         &cached,
-                                         ir_blake3_cache_key);
-      if (!cached.data_size)
-         needs_caching = true;
+      if (llvm->draw->shared_cache) {
+         void *entries[LP_SHARED_CACHE_MAX_ENTRIES] = { 0 };
+         struct lp_shared_code *shared =
+            lp_shared_cache_lookup(llvm->draw->shared_cache, LP_SHCACHE_STAGE_GS,
+                                   ir_blake3_cache_key, 1, entries);
+         if (shared) {
+            variant->gallivm = gallivm_create_from_shared(shared);
+            if (variant->gallivm) {
+               variant->jit_func = (draw_gs_jit_func)entries[0];
+               shader->variants_created++;
+               return variant;
+            }
+            lp_shared_code_destroy(shared);
+         }
+      }
+
+      if (llvm->draw->disk_cache_cookie) {
+         llvm->draw->disk_cache_find_shader(llvm->draw->disk_cache_cookie,
+                                            &cached,
+                                            ir_blake3_cache_key);
+         if (!cached.data_size)
+            needs_caching = true;
+      }
    }
    variant->gallivm = gallivm_create(module_name, &llvm->context, &cached);
 
@@ -2598,6 +2667,31 @@ draw_gs_llvm_create_variant(struct draw_llvm *llvm,
 
    variant->jit_func = (draw_gs_jit_func)
          gallivm_jit_function(variant->gallivm, variant->function, variant->function_name);
+
+   if (have_ir_key && llvm->draw->shared_cache && cached.data && cached.data_size && !cached.dont_cache) {
+      const char *names[LP_SHARED_CACHE_MAX_ENTRIES] = { variant->function_name };
+      if (lp_shared_cache_store(llvm->draw->shared_cache, LP_SHCACHE_STAGE_GS,
+                                ir_blake3_cache_key, cached.data, cached.data_size, 1, names)) {
+         void *entries[LP_SHARED_CACHE_MAX_ENTRIES] = { 0 };
+         struct lp_shared_code *shared =
+            lp_shared_cache_lookup(llvm->draw->shared_cache, LP_SHCACHE_STAGE_GS,
+                                   ir_blake3_cache_key, 1, entries);
+         if (shared && lp_shared_code_is_direct_exec(shared)) {
+            struct gallivm_state *shared_gvm = gallivm_create_from_shared(shared);
+            if (shared_gvm) {
+               if (needs_caching)
+                  llvm->draw->disk_cache_insert_shader(llvm->draw->disk_cache_cookie,
+                                                       &cached, ir_blake3_cache_key);
+               gallivm_destroy_locked(variant->gallivm);
+               variant->gallivm = shared_gvm;
+               variant->jit_func = (draw_gs_jit_func)entries[0];
+               shader->variants_created++;
+               return variant;
+            }
+         }
+         lp_shared_code_destroy(shared);
+      }
+   }
 
    if (needs_caching)
       llvm->draw->disk_cache_insert_shader(llvm->draw->disk_cache_cookie,
@@ -3252,18 +3346,39 @@ draw_tcs_llvm_create_variant(struct draw_llvm *llvm,
 
    memcpy(&variant->key, key, shader->variant_key_size);
 
-   if (shader->base.state.ir.nir && llvm->draw->disk_cache_cookie) {
+   bool have_ir_key = false;
+   if (shader->base.state.ir.nir &&
+       (llvm->draw->disk_cache_cookie || llvm->draw->shared_cache)) {
       draw_get_ir_cache_key(shader->base.state.ir.nir,
                             key,
                             shader->variant_key_size,
                             num_outputs,
                             ir_blake3_cache_key);
+      have_ir_key = true;
 
-      llvm->draw->disk_cache_find_shader(llvm->draw->disk_cache_cookie,
-                                         &cached,
-                                         ir_blake3_cache_key);
-      if (!cached.data_size)
-         needs_caching = true;
+      if (llvm->draw->shared_cache) {
+         void *entries[LP_SHARED_CACHE_MAX_ENTRIES] = { 0 };
+         struct lp_shared_code *shared =
+            lp_shared_cache_lookup(llvm->draw->shared_cache, LP_SHCACHE_STAGE_TCS,
+                                   ir_blake3_cache_key, 1, entries);
+         if (shared) {
+            variant->gallivm = gallivm_create_from_shared(shared);
+            if (variant->gallivm) {
+               variant->jit_func = (draw_tcs_jit_func)entries[0];
+               shader->variants_created++;
+               return variant;
+            }
+            lp_shared_code_destroy(shared);
+         }
+      }
+
+      if (llvm->draw->disk_cache_cookie) {
+         llvm->draw->disk_cache_find_shader(llvm->draw->disk_cache_cookie,
+                                            &cached,
+                                            ir_blake3_cache_key);
+         if (!cached.data_size)
+            needs_caching = true;
+      }
    }
 
    variant->gallivm = gallivm_create(module_name, &llvm->context, &cached);
@@ -3281,6 +3396,31 @@ draw_tcs_llvm_create_variant(struct draw_llvm *llvm,
 
    variant->jit_func = (draw_tcs_jit_func)
       gallivm_jit_function(variant->gallivm, variant->function, variant->function_name);
+
+   if (have_ir_key && llvm->draw->shared_cache && cached.data && cached.data_size && !cached.dont_cache) {
+      const char *names[LP_SHARED_CACHE_MAX_ENTRIES] = { variant->function_name };
+      if (lp_shared_cache_store(llvm->draw->shared_cache, LP_SHCACHE_STAGE_TCS,
+                                ir_blake3_cache_key, cached.data, cached.data_size, 1, names)) {
+         void *entries[LP_SHARED_CACHE_MAX_ENTRIES] = { 0 };
+         struct lp_shared_code *shared =
+            lp_shared_cache_lookup(llvm->draw->shared_cache, LP_SHCACHE_STAGE_TCS,
+                                   ir_blake3_cache_key, 1, entries);
+         if (shared && lp_shared_code_is_direct_exec(shared)) {
+            struct gallivm_state *shared_gvm = gallivm_create_from_shared(shared);
+            if (shared_gvm) {
+               if (needs_caching)
+                  llvm->draw->disk_cache_insert_shader(llvm->draw->disk_cache_cookie,
+                                                       &cached, ir_blake3_cache_key);
+               gallivm_destroy_locked(variant->gallivm);
+               variant->gallivm = shared_gvm;
+               variant->jit_func = (draw_tcs_jit_func)entries[0];
+               shader->variants_created++;
+               return variant;
+            }
+         }
+         lp_shared_code_destroy(shared);
+      }
+   }
 
    if (needs_caching)
       llvm->draw->disk_cache_insert_shader(llvm->draw->disk_cache_cookie,
@@ -3798,18 +3938,39 @@ draw_tes_llvm_create_variant(struct draw_llvm *llvm,
             variant->shader->variants_created);
 
    memcpy(&variant->key, key, shader->variant_key_size);
-   if (shader->base.state.ir.nir && llvm->draw->disk_cache_cookie) {
+   bool have_ir_key = false;
+   if (shader->base.state.ir.nir &&
+       (llvm->draw->disk_cache_cookie || llvm->draw->shared_cache)) {
       draw_get_ir_cache_key(shader->base.state.ir.nir,
                             key,
                             shader->variant_key_size,
                             num_outputs,
                             ir_blake3_cache_key);
+      have_ir_key = true;
 
-      llvm->draw->disk_cache_find_shader(llvm->draw->disk_cache_cookie,
-                                         &cached,
-                                         ir_blake3_cache_key);
-      if (!cached.data_size)
-         needs_caching = true;
+      if (llvm->draw->shared_cache) {
+         void *entries[LP_SHARED_CACHE_MAX_ENTRIES] = { 0 };
+         struct lp_shared_code *shared =
+            lp_shared_cache_lookup(llvm->draw->shared_cache, LP_SHCACHE_STAGE_TES,
+                                   ir_blake3_cache_key, 1, entries);
+         if (shared) {
+            variant->gallivm = gallivm_create_from_shared(shared);
+            if (variant->gallivm) {
+               variant->jit_func = (draw_tes_jit_func)entries[0];
+               shader->variants_created++;
+               return variant;
+            }
+            lp_shared_code_destroy(shared);
+         }
+      }
+
+      if (llvm->draw->disk_cache_cookie) {
+         llvm->draw->disk_cache_find_shader(llvm->draw->disk_cache_cookie,
+                                            &cached,
+                                            ir_blake3_cache_key);
+         if (!cached.data_size)
+            needs_caching = true;
+      }
    }
    variant->gallivm = gallivm_create(module_name, &llvm->context, &cached);
 
@@ -3829,6 +3990,31 @@ draw_tes_llvm_create_variant(struct draw_llvm *llvm,
 
    variant->jit_func = (draw_tes_jit_func)
       gallivm_jit_function(variant->gallivm, variant->function, variant->function_name);
+
+   if (have_ir_key && llvm->draw->shared_cache && cached.data && cached.data_size && !cached.dont_cache) {
+      const char *names[LP_SHARED_CACHE_MAX_ENTRIES] = { variant->function_name };
+      if (lp_shared_cache_store(llvm->draw->shared_cache, LP_SHCACHE_STAGE_TES,
+                                ir_blake3_cache_key, cached.data, cached.data_size, 1, names)) {
+         void *entries[LP_SHARED_CACHE_MAX_ENTRIES] = { 0 };
+         struct lp_shared_code *shared =
+            lp_shared_cache_lookup(llvm->draw->shared_cache, LP_SHCACHE_STAGE_TES,
+                                   ir_blake3_cache_key, 1, entries);
+         if (shared && lp_shared_code_is_direct_exec(shared)) {
+            struct gallivm_state *shared_gvm = gallivm_create_from_shared(shared);
+            if (shared_gvm) {
+               if (needs_caching)
+                  llvm->draw->disk_cache_insert_shader(llvm->draw->disk_cache_cookie,
+                                                       &cached, ir_blake3_cache_key);
+               gallivm_destroy_locked(variant->gallivm);
+               variant->gallivm = shared_gvm;
+               variant->jit_func = (draw_tes_jit_func)entries[0];
+               shader->variants_created++;
+               return variant;
+            }
+         }
+         lp_shared_code_destroy(shared);
+      }
+   }
 
    if (needs_caching)
       llvm->draw->disk_cache_insert_shader(llvm->draw->disk_cache_cookie,

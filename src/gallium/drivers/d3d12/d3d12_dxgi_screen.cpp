@@ -30,6 +30,61 @@
 #include "util/u_dl.h"
 
 #include <dxgi1_4.h>
+#include "winddk_compat.h"
+#include <d3dkmthk.h>
+
+static bool
+d3d12_dxgi_umd_is_bridge_or_software(const WCHAR *path)
+{
+   const WCHAR *base = path;
+   if (!path || !path[0])
+      return true;
+   for (const WCHAR *p = path; *p; ++p) {
+      if (*p == L'\\' || *p == L'/')
+         base = p + 1;
+   }
+   return _wcsicmp(base, L"d3d12vk.dll") == 0 ||
+          _wcsicmp(base, L"softgpud3d12.dll") == 0 ||
+          _wcsicmp(base, L"d3d10warp.dll") == 0;
+}
+
+static bool
+d3d12_dxgi_adapter_is_native_hardware(IDXGIAdapter1 *adapter)
+{
+   DXGI_ADAPTER_DESC1 desc = {};
+   if (FAILED(adapter->GetDesc1(&desc)))
+      return false;
+   if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
+      return false;
+
+   D3DKMT_OPENADAPTERFROMLUID open = {};
+   open.AdapterLuid = desc.AdapterLuid;
+   if (D3DKMTOpenAdapterFromLuid(&open) < 0)
+      return false;
+
+   bool allowed = false;
+   D3DKMT_ADAPTERTYPE adapter_type = {};
+   D3DKMT_QUERYADAPTERINFO query = {};
+   query.hAdapter = open.hAdapter;
+   query.Type = KMTQAITYPE_ADAPTERTYPE;
+   query.pPrivateDriverData = &adapter_type;
+   query.PrivateDriverDataSize = sizeof(adapter_type);
+   if (D3DKMTQueryAdapterInfo(&query) >= 0 &&
+       !adapter_type.SoftwareDevice && adapter_type.RenderSupported) {
+      D3DKMT_UMDFILENAMEINFO umd_name = {};
+      umd_name.Version = KMTUMDVERSION_DX12;
+      query.Type = KMTQAITYPE_UMDRIVERNAME;
+      query.pPrivateDriverData = &umd_name;
+      query.PrivateDriverDataSize = sizeof(umd_name);
+      if (D3DKMTQueryAdapterInfo(&query) >= 0 &&
+          !d3d12_dxgi_umd_is_bridge_or_software(umd_name.UmdFileName))
+         allowed = true;
+   }
+
+   D3DKMT_CLOSEADAPTER close_arg = { open.hAdapter };
+   (void)D3DKMTCloseAdapter(&close_arg);
+   return allowed;
+}
 
 static IDXGIFactory4 *
 get_dxgi_factory()
@@ -76,8 +131,12 @@ choose_dxgi_adapter(IDXGIFactory4 *factory, LUID *adapter)
    IDXGIAdapter3 *ret;
    if (adapter) {
       if (SUCCEEDED(factory->EnumAdapterByLuid(*adapter,
-                                               IID_PPV_ARGS(&ret))))
-         return ret;
+                                               IID_PPV_ARGS(&ret)))) {
+         if (d3d12_dxgi_adapter_is_native_hardware(ret))
+            return ret;
+         ret->Release();
+         return NULL;
+      }
       debug_printf("D3D12: requested adapter missing, falling back to auto-detection...\n");
    }
 
@@ -89,12 +148,12 @@ choose_dxgi_adapter(IDXGIFactory4 *factory, LUID *adapter)
       return NULL;
    }
 
-   // The first adapter is the default
-   IDXGIAdapter1 *adapter1;
-   if (SUCCEEDED(factory->EnumAdapters1(0, &adapter1))) {
-      HRESULT hr = adapter1->QueryInterface(&ret);
+   IDXGIAdapter1 *adapter1 = NULL;
+   for (UINT i = 0; SUCCEEDED(factory->EnumAdapters1(i, &adapter1)); ++i) {
+      bool ok = d3d12_dxgi_adapter_is_native_hardware(adapter1);
+      HRESULT hr = ok ? adapter1->QueryInterface(&ret) : E_FAIL;
       adapter1->Release();
-      if (SUCCEEDED(hr))
+      if (ok && SUCCEEDED(hr))
          return ret;
    }
 

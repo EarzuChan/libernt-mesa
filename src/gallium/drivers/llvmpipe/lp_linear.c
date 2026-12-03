@@ -335,7 +335,7 @@ lp_linear_check_variant(struct lp_fragment_shader_variant *variant,
 
    /* Check shader.  May not have been jitted.
     */
-   if (jit->linear_function == NULL) {
+   if (jit->linear_function == NULL && variant->jit_linear_llvm == NULL) {
       if (LP_DEBUG & DEBUG_LINEAR)
          debug_printf("  -- no linear shader\n");
       goto fail;

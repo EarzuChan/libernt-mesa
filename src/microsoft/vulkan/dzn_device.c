@@ -1754,6 +1754,12 @@ dzn_instance_add_physical_device(struct vk_instance *instance,
        !desc->is_warp)
       return VK_SUCCESS;
 
+#ifdef _WIN32
+   if (!(dzn_instance->debug_flags & DZN_DEBUG_WARP) &&
+       !dzn_adapter_is_allowed_on12(desc))
+      return VK_SUCCESS;
+#endif
+
    return dzn_physical_device_create(instance, adapter, desc);
 }
 

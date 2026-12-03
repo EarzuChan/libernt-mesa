@@ -16,20 +16,12 @@
 #include <string.h>
 #include <vector>
 
-#include <vkd3d_shader.h>
+#include "ShaderNIRCore.h"
 
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/spirv/nir_spirv.h"
 #include "util/ralloc.h"
-
-#define D3D10UMD_DESC_SET_CBV         0u
-#define D3D10UMD_DESC_SET_SRV         1u
-#define D3D10UMD_DESC_SET_SAMPLER     2u
-#define D3D10UMD_DESC_SET_UAV         3u
-#define D3D10UMD_DESC_SET_UAV_COUNTER 4u
-
-#define D3D10UMD_UAV_COUNTER_IMAGE_BASE 8u
 
 #define DXBC_TAG(a, b, c, d) \
    ((uint32_t)(uint8_t)(a) | ((uint32_t)(uint8_t)(b) << 8) | \
@@ -512,42 +504,33 @@ apply_tes_tessellation_modes(nir_shader *nir,
    }
 }
 
+static const struct vkd3d_shader_compile_option shader_nir_compile_options[] = {
+   { VKD3D_SHADER_COMPILE_OPTION_API_VERSION, VKD3D_SHADER_API_VERSION_1_15 },
+   { VKD3D_SHADER_COMPILE_OPTION_STRIP_DEBUG, 1 },
+   { VKD3D_SHADER_COMPILE_OPTION_BUFFER_UAV, VKD3D_SHADER_COMPILE_OPTION_BUFFER_UAV_STORAGE_TEXEL_BUFFER },
+   { VKD3D_SHADER_COMPILE_OPTION_TYPED_UAV, VKD3D_SHADER_COMPILE_OPTION_TYPED_UAV_READ_FORMAT_UNKNOWN },
+   { VKD3D_SHADER_COMPILE_OPTION_FRAGMENT_COORDINATE_ORIGIN, VKD3D_SHADER_COMPILE_OPTION_FRAGMENT_COORDINATE_ORIGIN_UPPER_LEFT },
+   { VKD3D_SHADER_COMPILE_OPTION_FEATURE,
+     VKD3D_SHADER_COMPILE_OPTION_FEATURE_INT64 |
+     VKD3D_SHADER_COMPILE_OPTION_FEATURE_FLOAT64 |
+     VKD3D_SHADER_COMPILE_OPTION_FEATURE_ZERO_INITIALIZE_WORKGROUP_MEMORY },
+};
+
 bool
-ShaderCompileNIR(Device *pDevice,
-                 Shader *pShader,
-                 mesa_shader_stage stage,
-                 const UINT *pShaderCode,
-                 const D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures,
-                 const D3D11DDIARG_TESSELLATION_IO_SIGNATURES *pTessSignatures)
+ShaderNIRWrapDxbc(const UINT *pShaderCode,
+                  mesa_shader_stage stage,
+                  const D3D10DDIARG_SIGNATURE_ENTRY *in_entries, UINT in_count,
+                  const D3D10DDIARG_SIGNATURE_ENTRY *out_entries, UINT out_count,
+                  const D3D10DDIARG_SIGNATURE_ENTRY *patch_entries, UINT patch_count,
+                  struct vkd3d_shader_code *dxbc)
 {
-   if (!pDevice || !pDevice->screen || !pDevice->pipe || !pShader ||
-       !pShaderCode || pShaderCode[1] < 2)
+   memset(dxbc, 0, sizeof(*dxbc));
+   if (!pShaderCode || pShaderCode[1] < 2)
       return false;
 
    const UINT ver = pShaderCode[0];
    const UINT prog_type = (ver >> 16) & 0xffffu;
    const UINT major = (ver >> 4) & 0xfu;
-
-   const D3D10DDIARG_SIGNATURE_ENTRY *in_entries = NULL;
-   UINT in_count = 0;
-   const D3D10DDIARG_SIGNATURE_ENTRY *out_entries = NULL;
-   UINT out_count = 0;
-   const D3D10DDIARG_SIGNATURE_ENTRY *patch_entries = NULL;
-   UINT patch_count = 0;
-
-   if (pTessSignatures) {
-      in_entries = pTessSignatures->pInputSignature;
-      in_count = pTessSignatures->NumInputSignatureEntries;
-      out_entries = pTessSignatures->pOutputSignature;
-      out_count = pTessSignatures->NumOutputSignatureEntries;
-      patch_entries = pTessSignatures->pPatchConstantSignature;
-      patch_count = pTessSignatures->NumPatchConstantSignatureEntries;
-   } else if (pSignatures) {
-      in_entries = pSignatures->pInputSignature;
-      in_count = pSignatures->NumInputSignatureEntries;
-      out_entries = pSignatures->pOutputSignature;
-      out_count = pSignatures->NumOutputSignatureEntries;
-   }
 
    const PsSystemOutputScan ps_scan =
       (prog_type == 0u) ? scan_ps_system_outputs(pShaderCode)
@@ -585,37 +568,32 @@ ShaderCompileNIR(Device *pDevice,
    sections[num_sections].data.size = (size_t)pShaderCode[1] * sizeof(UINT);
    ++num_sections;
 
-   struct vkd3d_shader_code dxbc = {};
-   if (vkd3d_shader_serialize_dxbc(num_sections, sections, &dxbc, NULL) < 0)
-      return false;
+   return vkd3d_shader_serialize_dxbc(num_sections, sections, dxbc, NULL) >= 0;
+}
 
-   static const struct vkd3d_shader_compile_option compile_options[] = {
-      { VKD3D_SHADER_COMPILE_OPTION_API_VERSION, VKD3D_SHADER_API_VERSION_1_15 },
-      { VKD3D_SHADER_COMPILE_OPTION_STRIP_DEBUG, 1 },
-      { VKD3D_SHADER_COMPILE_OPTION_BUFFER_UAV, VKD3D_SHADER_COMPILE_OPTION_BUFFER_UAV_STORAGE_TEXEL_BUFFER },
-      { VKD3D_SHADER_COMPILE_OPTION_TYPED_UAV, VKD3D_SHADER_COMPILE_OPTION_TYPED_UAV_READ_FORMAT_UNKNOWN },
-      { VKD3D_SHADER_COMPILE_OPTION_FRAGMENT_COORDINATE_ORIGIN, VKD3D_SHADER_COMPILE_OPTION_FRAGMENT_COORDINATE_ORIGIN_UPPER_LEFT },
-      { VKD3D_SHADER_COMPILE_OPTION_FEATURE,
-        VKD3D_SHADER_COMPILE_OPTION_FEATURE_INT64 |
-        VKD3D_SHADER_COMPILE_OPTION_FEATURE_FLOAT64 |
-        VKD3D_SHADER_COMPILE_OPTION_FEATURE_ZERO_INITIALIZE_WORKGROUP_MEMORY },
-   };
-
-   struct vkd3d_shader_scan_hull_shader_tessellation_info hs_tess_info = {};
-   hs_tess_info.type = VKD3D_SHADER_STRUCTURE_TYPE_SCAN_HULL_SHADER_TESSELLATION_INFO;
-
-   struct vkd3d_shader_scan_descriptor_info scan_desc = {};
-   scan_desc.type = VKD3D_SHADER_STRUCTURE_TYPE_SCAN_DESCRIPTOR_INFO;
-   scan_desc.next = (stage == MESA_SHADER_TESS_CTRL) ? &hs_tess_info : NULL;
+bool
+ShaderNIRScan(const struct vkd3d_shader_code *dxbc,
+              enum vkd3d_shader_source_type source_type,
+              mesa_shader_stage stage,
+              struct vkd3d_shader_scan_descriptor_info *descriptors,
+              struct vkd3d_shader_scan_hull_shader_tessellation_info *hs_tess_info)
+{
+   memset(descriptors, 0, sizeof(*descriptors));
+   descriptors->type = VKD3D_SHADER_STRUCTURE_TYPE_SCAN_DESCRIPTOR_INFO;
+   if (stage == MESA_SHADER_TESS_CTRL && hs_tess_info) {
+      memset(hs_tess_info, 0, sizeof(*hs_tess_info));
+      hs_tess_info->type = VKD3D_SHADER_STRUCTURE_TYPE_SCAN_HULL_SHADER_TESSELLATION_INFO;
+      descriptors->next = hs_tess_info;
+   }
 
    struct vkd3d_shader_compile_info scan_info = {};
    scan_info.type = VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO;
-   scan_info.next = &scan_desc;
-   scan_info.source = dxbc;
-   scan_info.source_type = VKD3D_SHADER_SOURCE_DXBC_TPF;
+   scan_info.next = descriptors;
+   scan_info.source = *dxbc;
+   scan_info.source_type = source_type;
    scan_info.target_type = VKD3D_SHADER_TARGET_SPIRV_BINARY;
-   scan_info.options = compile_options;
-   scan_info.option_count = ARRAY_SIZE(compile_options);
+   scan_info.options = shader_nir_compile_options;
+   scan_info.option_count = ARRAY_SIZE(shader_nir_compile_options);
    scan_info.log_level = VKD3D_SHADER_LOG_WARNING;
 
    char *scan_msgs = NULL;
@@ -625,7 +603,290 @@ ShaderCompileNIR(Device *pDevice,
          DebugPrintf("ShaderCompileNIR scan error (%d): %s\n", scan_ret, scan_msgs);
       vkd3d_shader_free_messages(scan_msgs);
    }
-   if (scan_ret < 0) {
+   return scan_ret >= 0;
+}
+
+bool
+ShaderNIRCompileSpirv(const struct vkd3d_shader_code *dxbc,
+                      enum vkd3d_shader_source_type source_type,
+                      mesa_shader_stage stage,
+                      const struct vkd3d_shader_resource_binding *bindings, unsigned binding_count,
+                      const struct vkd3d_shader_uav_counter_binding *uav_counters, unsigned uav_counter_count,
+                      const struct vkd3d_shader_push_constant_buffer *push_constants, unsigned push_constant_count,
+                      struct vkd3d_shader_code *spirv)
+{
+   static const enum vkd3d_shader_spirv_extension spirv_exts[] = {
+      VKD3D_SHADER_SPIRV_EXTENSION_EXT_DEMOTE_TO_HELPER_INVOCATION,
+      VKD3D_SHADER_SPIRV_EXTENSION_EXT_STENCIL_EXPORT,
+      VKD3D_SHADER_SPIRV_EXTENSION_EXT_VIEWPORT_INDEX_LAYER,
+   };
+
+   memset(spirv, 0, sizeof(*spirv));
+
+   struct vkd3d_shader_spirv_domain_shader_target_info ds_target = {};
+   ds_target.type = VKD3D_SHADER_STRUCTURE_TYPE_SPIRV_DOMAIN_SHADER_TARGET_INFO;
+   ds_target.output_primitive = VKD3D_SHADER_TESSELLATOR_OUTPUT_TRIANGLE_CW;
+   ds_target.partitioning = VKD3D_SHADER_TESSELLATOR_PARTITIONING_INTEGER;
+
+   struct vkd3d_shader_spirv_target_info spirv_target = {};
+   spirv_target.type = VKD3D_SHADER_STRUCTURE_TYPE_SPIRV_TARGET_INFO;
+   spirv_target.next = (stage == MESA_SHADER_TESS_EVAL) ? &ds_target : NULL;
+   spirv_target.entry_point = "main";
+   spirv_target.environment = VKD3D_SHADER_SPIRV_ENVIRONMENT_VULKAN_1_0;
+   spirv_target.extensions = spirv_exts;
+   spirv_target.extension_count = ARRAY_SIZE(spirv_exts);
+
+   struct vkd3d_shader_interface_info iface_info = {};
+   iface_info.type = VKD3D_SHADER_STRUCTURE_TYPE_INTERFACE_INFO;
+   iface_info.next = &spirv_target;
+   iface_info.bindings = binding_count ? bindings : NULL;
+   iface_info.binding_count = binding_count;
+   iface_info.push_constant_buffers = push_constant_count ? push_constants : NULL;
+   iface_info.push_constant_buffer_count = push_constant_count;
+   iface_info.uav_counters = uav_counter_count ? uav_counters : NULL;
+   iface_info.uav_counter_count = uav_counter_count;
+
+   struct vkd3d_shader_compile_info compile_info = {};
+   compile_info.type = VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO;
+   compile_info.next = &iface_info;
+   compile_info.source = *dxbc;
+   compile_info.source_type = source_type;
+   compile_info.target_type = VKD3D_SHADER_TARGET_SPIRV_BINARY;
+   compile_info.options = shader_nir_compile_options;
+   compile_info.option_count = ARRAY_SIZE(shader_nir_compile_options);
+   compile_info.log_level = VKD3D_SHADER_LOG_WARNING;
+
+   char *compile_msgs = NULL;
+   const int comp_ret = vkd3d_shader_compile(&compile_info, spirv, &compile_msgs);
+   if (compile_msgs) {
+      if (comp_ret < 0)
+         DebugPrintf("ShaderCompileNIR compile error (%d): %s\n", comp_ret, compile_msgs);
+      vkd3d_shader_free_messages(compile_msgs);
+   }
+   if (comp_ret < 0 || !spirv->code || (spirv->size % 4) != 0) {
+      if (spirv->code)
+         vkd3d_shader_free_shader_code(spirv);
+      memset(spirv, 0, sizeof(*spirv));
+      return false;
+   }
+   return true;
+}
+
+nir_shader *
+ShaderNIRFromSpirv(struct pipe_screen *screen,
+                   mesa_shader_stage stage,
+                   const struct vkd3d_shader_code *spirv,
+                   uint8_t vs_input_driver_loc[PIPE_MAX_ATTRIBS],
+                   unsigned *num_vs_inputs)
+{
+   struct spirv_to_nir_options vtn_opts = {};
+   vtn_opts.environment = NIR_SPIRV_VULKAN;
+   vtn_opts.ubo_addr_format = nir_address_format_32bit_index_offset;
+   vtn_opts.ssbo_addr_format = nir_address_format_32bit_index_offset;
+   vtn_opts.shared_addr_format = nir_address_format_32bit_offset;
+   vtn_opts.skip_os_break_in_debug_build = true;
+
+   const nir_shader_compiler_options *nir_opts = screen->nir_options[stage];
+   nir_shader *nir = spirv_to_nir(static_cast<const uint32_t *>(spirv->code),
+                                  spirv->size / sizeof(uint32_t),
+                                  NULL, stage, "main", &vtn_opts, nir_opts);
+   if (!nir)
+      return NULL;
+
+   nir->info.separate_shader = true;
+
+   NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);
+   NIR_PASS(_, nir, nir_lower_returns);
+   NIR_PASS(_, nir, nir_inline_functions);
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_opt_deref);
+   nir_remove_non_entrypoints(nir);
+   NIR_PASS(_, nir, nir_lower_variable_initializers, (nir_variable_mode)~0);
+   NIR_PASS(_, nir, nir_split_var_copies);
+   NIR_PASS(_, nir, nir_split_per_member_structs);
+   NIR_PASS(_, nir, nir_remove_dead_variables,
+            nir_var_shader_in | nir_var_shader_out | nir_var_system_value, NULL);
+   nir_gather_clip_cull_distance_sizes_from_vars(nir);
+
+   if (stage != MESA_SHADER_TESS_CTRL) {
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, remove_non_compute_barriers_cb,
+               nir_metadata_control_flow,
+               stage == MESA_SHADER_COMPUTE ? (void *)(uintptr_t)1 : NULL);
+   }
+
+   nir_lower_sysvals_to_varyings_options sysvals_opts = {};
+   sysvals_opts.frag_coord = !screen->caps.fs_position_is_sysval;
+   sysvals_opts.point_coord = !screen->caps.fs_point_is_sysval;
+   sysvals_opts.layer_id = true;
+   sysvals_opts.primitive_id = (stage == MESA_SHADER_FRAGMENT);
+   NIR_PASS(_, nir, nir_lower_sysvals_to_varyings, &sysvals_opts);
+
+   NIR_PASS(_, nir, nir_lower_system_values);
+   NIR_PASS(_, nir, nir_lower_is_helper_invocation);
+
+   nir_lower_compute_system_values_options cs_sv_opts = {};
+   NIR_PASS(_, nir, nir_lower_compute_system_values, &cs_sv_opts);
+
+   NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries,
+            nir_shader_get_entrypoint(nir),
+            nir_var_shader_out | nir_var_shader_in);
+   NIR_PASS(_, nir, nir_split_var_copies);
+   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+   NIR_PASS(_, nir, nir_lower_memcpy);
+
+   NIR_PASS(_, nir, nir_lower_explicit_io,
+            nir_var_mem_ubo | nir_var_mem_ssbo,
+            nir_address_format_32bit_index_offset);
+
+   NIR_PASS(_, nir, nir_shader_instructions_pass, lower_vk_resources_cb,
+            nir_metadata_control_flow, NULL);
+
+   NIR_PASS(_, nir, nir_lower_samplers);
+
+   if (stage == MESA_SHADER_COMPUTE) {
+      NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared, shared_var_info);
+      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared, nir_address_format_32bit_offset);
+   }
+
+   if (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_GEOMETRY) {
+      NIR_PASS(_, nir, nir_lower_io_array_vars_to_elements_no_indirects, false);
+   } else if (stage == MESA_SHADER_FRAGMENT) {
+      NIR_PASS(_, nir, nir_lower_io_array_vars_to_elements_no_indirects, true);
+   } else if (stage == MESA_SHADER_TESS_CTRL) {
+      NIR_PASS(_, nir, nir_lower_array_deref_of_vec, nir_var_shader_out, NULL,
+               (nir_lower_array_deref_of_vec_options)(
+                  nir_lower_direct_array_deref_of_vec_store |
+                  nir_lower_indirect_array_deref_of_vec_store));
+   }
+
+   nir_lower_tex_options tex_opts = {};
+   tex_opts.lower_tg4_offsets = true;
+   NIR_PASS(_, nir, nir_lower_tex, &tex_opts);
+
+   if (nir_opts && nir_opts->lower_int64_options)
+      NIR_PASS(_, nir, nir_lower_int64);
+
+   optimize_d3d_nir(nir);
+   NIR_PASS(_, nir, nir_lower_var_copies);
+   NIR_PASS(_, nir, nir_remove_dead_variables,
+            nir_var_function_temp | nir_var_shader_temp, NULL);
+   NIR_PASS(_, nir, nir_opt_dce);
+
+   for (unsigned i = 0; i < PIPE_MAX_ATTRIBS; ++i)
+      vs_input_driver_loc[i] = 0xffu;
+   *num_vs_inputs = 0;
+
+   if (stage == MESA_SHADER_VERTEX) {
+      unsigned next_loc = 0;
+      uint32_t assigned_loc[PIPE_MAX_ATTRIBS];
+      for (unsigned i = 0; i < PIPE_MAX_ATTRIBS; ++i)
+         assigned_loc[i] = ~0u;
+
+      nir_foreach_shader_in_variable(var, nir) {
+         if (var->data.location >= VERT_ATTRIB_GENERIC0) {
+            const unsigned reg = var->data.location - VERT_ATTRIB_GENERIC0;
+            if (reg < PIPE_MAX_ATTRIBS) {
+               if (assigned_loc[reg] == ~0u) {
+                  assigned_loc[reg] = next_loc++;
+                  vs_input_driver_loc[reg] = (uint8_t)assigned_loc[reg];
+               }
+               var->data.driver_location = assigned_loc[reg];
+            } else {
+               var->data.driver_location = next_loc++;
+            }
+         } else {
+            var->data.driver_location = next_loc++;
+         }
+      }
+      nir->num_inputs = next_loc;
+      *num_vs_inputs = next_loc;
+   } else {
+      nir_assign_io_var_locations(nir, nir_var_shader_in);
+   }
+
+   nir_assign_io_var_locations(nir, nir_var_shader_out);
+   return nir;
+}
+
+void
+ShaderNIRFinalize(struct pipe_screen *screen,
+                  nir_shader *nir,
+                  unsigned num_textures,
+                  uint32_t samplers_mask,
+                  uint32_t images_mask,
+                  uint32_t image_buffers_mask,
+                  uint32_t msaa_images_mask,
+                  unsigned num_ubos)
+{
+   if (screen->finalize_nir)
+      screen->finalize_nir(screen, nir, true);
+
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+
+   BITSET_ZERO(nir->info.textures_used);
+   for (unsigned i = 0; i < num_textures && i < PIPE_MAX_SHADER_SAMPLER_VIEWS; ++i)
+      BITSET_SET(nir->info.textures_used, i);
+   nir->info.num_textures = num_textures;
+
+   BITSET_ZERO(nir->info.samplers_used);
+   nir->info.samplers_used[0] = samplers_mask;
+
+   BITSET_ZERO(nir->info.images_used);
+   BITSET_ZERO(nir->info.image_buffers);
+   BITSET_ZERO(nir->info.msaa_images);
+   nir->info.images_used[0] = images_mask;
+   nir->info.image_buffers[0] = image_buffers_mask;
+   nir->info.msaa_images[0] = msaa_images_mask;
+   nir->info.num_images = util_last_bit(images_mask);
+   nir->info.num_ubos = num_ubos;
+   if (images_mask)
+      nir->info.writes_memory = true;
+
+   nir_sweep(nir);
+}
+
+bool
+ShaderCompileNIR(Device *pDevice,
+                 Shader *pShader,
+                 mesa_shader_stage stage,
+                 const UINT *pShaderCode,
+                 const D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures,
+                 const D3D11DDIARG_TESSELLATION_IO_SIGNATURES *pTessSignatures)
+{
+   if (!pDevice || !pDevice->screen || !pDevice->pipe || !pShader ||
+       !pShaderCode || pShaderCode[1] < 2)
+      return false;
+
+   const D3D10DDIARG_SIGNATURE_ENTRY *in_entries = NULL;
+   UINT in_count = 0;
+   const D3D10DDIARG_SIGNATURE_ENTRY *out_entries = NULL;
+   UINT out_count = 0;
+   const D3D10DDIARG_SIGNATURE_ENTRY *patch_entries = NULL;
+   UINT patch_count = 0;
+
+   if (pTessSignatures) {
+      in_entries = pTessSignatures->pInputSignature;
+      in_count = pTessSignatures->NumInputSignatureEntries;
+      out_entries = pTessSignatures->pOutputSignature;
+      out_count = pTessSignatures->NumOutputSignatureEntries;
+      patch_entries = pTessSignatures->pPatchConstantSignature;
+      patch_count = pTessSignatures->NumPatchConstantSignatureEntries;
+   } else if (pSignatures) {
+      in_entries = pSignatures->pInputSignature;
+      in_count = pSignatures->NumInputSignatureEntries;
+      out_entries = pSignatures->pOutputSignature;
+      out_count = pSignatures->NumOutputSignatureEntries;
+   }
+
+   struct vkd3d_shader_code dxbc = {};
+   if (!ShaderNIRWrapDxbc(pShaderCode, stage, in_entries, in_count, out_entries, out_count,
+                          patch_entries, patch_count, &dxbc))
+      return false;
+
+   struct vkd3d_shader_scan_hull_shader_tessellation_info hs_tess_info;
+   struct vkd3d_shader_scan_descriptor_info scan_desc;
+   if (!ShaderNIRScan(&dxbc, VKD3D_SHADER_SOURCE_DXBC_TPF, stage, &scan_desc, &hs_tess_info)) {
       vkd3d_shader_free_shader_code(&dxbc);
       return false;
    }
@@ -713,186 +974,20 @@ ShaderCompileNIR(Device *pDevice,
 
    vkd3d_shader_free_scan_descriptor_info(&scan_desc);
 
-   static const enum vkd3d_shader_spirv_extension spirv_exts[] = {
-      VKD3D_SHADER_SPIRV_EXTENSION_EXT_DEMOTE_TO_HELPER_INVOCATION,
-      VKD3D_SHADER_SPIRV_EXTENSION_EXT_STENCIL_EXPORT,
-      VKD3D_SHADER_SPIRV_EXTENSION_EXT_VIEWPORT_INDEX_LAYER,
-   };
-
-   struct vkd3d_shader_spirv_domain_shader_target_info ds_target = {};
-   ds_target.type = VKD3D_SHADER_STRUCTURE_TYPE_SPIRV_DOMAIN_SHADER_TARGET_INFO;
-   ds_target.output_primitive = VKD3D_SHADER_TESSELLATOR_OUTPUT_TRIANGLE_CW;
-   ds_target.partitioning = VKD3D_SHADER_TESSELLATOR_PARTITIONING_INTEGER;
-
-   struct vkd3d_shader_spirv_target_info spirv_target = {};
-   spirv_target.type = VKD3D_SHADER_STRUCTURE_TYPE_SPIRV_TARGET_INFO;
-   spirv_target.next = (stage == MESA_SHADER_TESS_EVAL) ? &ds_target : NULL;
-   spirv_target.entry_point = "main";
-   spirv_target.environment = VKD3D_SHADER_SPIRV_ENVIRONMENT_VULKAN_1_0;
-   spirv_target.extensions = spirv_exts;
-   spirv_target.extension_count = ARRAY_SIZE(spirv_exts);
-
-   struct vkd3d_shader_interface_info iface_info = {};
-   iface_info.type = VKD3D_SHADER_STRUCTURE_TYPE_INTERFACE_INFO;
-   iface_info.next = &spirv_target;
-   iface_info.bindings = bindings.empty() ? NULL : bindings.data();
-   iface_info.binding_count = (unsigned)bindings.size();
-   iface_info.uav_counters = uav_counters.empty() ? NULL : uav_counters.data();
-   iface_info.uav_counter_count = (unsigned)uav_counters.size();
-
-   struct vkd3d_shader_compile_info compile_info = {};
-   compile_info.type = VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO;
-   compile_info.next = &iface_info;
-   compile_info.source = dxbc;
-   compile_info.source_type = VKD3D_SHADER_SOURCE_DXBC_TPF;
-   compile_info.target_type = VKD3D_SHADER_TARGET_SPIRV_BINARY;
-   compile_info.options = compile_options;
-   compile_info.option_count = ARRAY_SIZE(compile_options);
-   compile_info.log_level = VKD3D_SHADER_LOG_WARNING;
-
    struct vkd3d_shader_code spirv = {};
-   char *compile_msgs = NULL;
-   const int comp_ret = vkd3d_shader_compile(&compile_info, &spirv, &compile_msgs);
+   const bool compiled = ShaderNIRCompileSpirv(&dxbc, VKD3D_SHADER_SOURCE_DXBC_TPF, stage,
+                                               bindings.data(), (unsigned)bindings.size(),
+                                               uav_counters.data(), (unsigned)uav_counters.size(),
+                                               NULL, 0, &spirv);
    vkd3d_shader_free_shader_code(&dxbc);
-   if (compile_msgs) {
-      if (comp_ret < 0)
-         DebugPrintf("ShaderCompileNIR compile error (%d): %s\n", comp_ret, compile_msgs);
-      vkd3d_shader_free_messages(compile_msgs);
-   }
-   if (comp_ret < 0 || !spirv.code || (spirv.size % 4) != 0) {
-      if (spirv.code)
-         vkd3d_shader_free_shader_code(&spirv);
+   if (!compiled)
       return false;
-   }
 
-   struct spirv_to_nir_options vtn_opts = {};
-   vtn_opts.environment = NIR_SPIRV_VULKAN;
-   vtn_opts.ubo_addr_format = nir_address_format_32bit_index_offset;
-   vtn_opts.ssbo_addr_format = nir_address_format_32bit_index_offset;
-   vtn_opts.shared_addr_format = nir_address_format_32bit_offset;
-   vtn_opts.skip_os_break_in_debug_build = true;
-
-   const nir_shader_compiler_options *nir_opts = pDevice->screen->nir_options[stage];
-   nir_shader *nir = spirv_to_nir(static_cast<const uint32_t *>(spirv.code),
-                                  spirv.size / sizeof(uint32_t),
-                                  NULL, stage, "main", &vtn_opts, nir_opts);
+   nir_shader *nir = ShaderNIRFromSpirv(pDevice->screen, stage, &spirv,
+                                        pShader->vs_input_driver_loc, &pShader->num_vs_inputs);
    vkd3d_shader_free_shader_code(&spirv);
    if (!nir)
       return false;
-
-   nir->info.separate_shader = true;
-
-   NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);
-   NIR_PASS(_, nir, nir_lower_returns);
-   NIR_PASS(_, nir, nir_inline_functions);
-   NIR_PASS(_, nir, nir_opt_copy_prop);
-   NIR_PASS(_, nir, nir_opt_constant_folding);
-   NIR_PASS(_, nir, nir_opt_deref);
-   nir_remove_non_entrypoints(nir);
-   NIR_PASS(_, nir, nir_lower_variable_initializers, (nir_variable_mode)~0);
-   NIR_PASS(_, nir, nir_split_var_copies);
-   NIR_PASS(_, nir, nir_split_per_member_structs);
-   NIR_PASS(_, nir, nir_remove_dead_variables,
-            nir_var_shader_in | nir_var_shader_out | nir_var_system_value, NULL);
-   nir_gather_clip_cull_distance_sizes_from_vars(nir);
-
-   if (stage != MESA_SHADER_TESS_CTRL) {
-      NIR_PASS(_, nir, nir_shader_intrinsics_pass, remove_non_compute_barriers_cb,
-               nir_metadata_control_flow,
-               stage == MESA_SHADER_COMPUTE ? (void *)(uintptr_t)1 : NULL);
-   }
-
-   nir_lower_sysvals_to_varyings_options sysvals_opts = {};
-   sysvals_opts.frag_coord = !pDevice->screen->caps.fs_position_is_sysval;
-   sysvals_opts.point_coord = !pDevice->screen->caps.fs_point_is_sysval;
-   sysvals_opts.layer_id = true;
-   sysvals_opts.primitive_id = (stage == MESA_SHADER_FRAGMENT);
-   NIR_PASS(_, nir, nir_lower_sysvals_to_varyings, &sysvals_opts);
-
-   NIR_PASS(_, nir, nir_lower_system_values);
-   NIR_PASS(_, nir, nir_lower_is_helper_invocation);
-
-   nir_lower_compute_system_values_options cs_sv_opts = {};
-   NIR_PASS(_, nir, nir_lower_compute_system_values, &cs_sv_opts);
-
-   NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries,
-            nir_shader_get_entrypoint(nir),
-            nir_var_shader_out | nir_var_shader_in);
-   NIR_PASS(_, nir, nir_split_var_copies);
-   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
-   NIR_PASS(_, nir, nir_lower_memcpy);
-
-   NIR_PASS(_, nir, nir_lower_explicit_io,
-            nir_var_mem_ubo | nir_var_mem_ssbo,
-            nir_address_format_32bit_index_offset);
-
-   NIR_PASS(_, nir, nir_shader_instructions_pass, lower_vk_resources_cb,
-            nir_metadata_control_flow, NULL);
-
-   NIR_PASS(_, nir, nir_lower_samplers);
-
-   if (stage == MESA_SHADER_COMPUTE) {
-      NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared, shared_var_info);
-      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared, nir_address_format_32bit_offset);
-   }
-
-   if (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_GEOMETRY) {
-      NIR_PASS(_, nir, nir_lower_io_array_vars_to_elements_no_indirects, false);
-   } else if (stage == MESA_SHADER_FRAGMENT) {
-      NIR_PASS(_, nir, nir_lower_io_array_vars_to_elements_no_indirects, true);
-   } else if (stage == MESA_SHADER_TESS_CTRL) {
-      NIR_PASS(_, nir, nir_lower_array_deref_of_vec, nir_var_shader_out, NULL,
-               (nir_lower_array_deref_of_vec_options)(
-                  nir_lower_direct_array_deref_of_vec_store |
-                  nir_lower_indirect_array_deref_of_vec_store));
-   }
-
-   nir_lower_tex_options tex_opts = {};
-   tex_opts.lower_tg4_offsets = true;
-   NIR_PASS(_, nir, nir_lower_tex, &tex_opts);
-
-   if (nir_opts && nir_opts->lower_int64_options)
-      NIR_PASS(_, nir, nir_lower_int64);
-
-   optimize_d3d_nir(nir);
-   NIR_PASS(_, nir, nir_lower_var_copies);
-   NIR_PASS(_, nir, nir_remove_dead_variables,
-            nir_var_function_temp | nir_var_shader_temp, NULL);
-   NIR_PASS(_, nir, nir_opt_dce);
-
-   for (unsigned i = 0; i < PIPE_MAX_ATTRIBS; ++i)
-      pShader->vs_input_driver_loc[i] = 0xffu;
-   pShader->num_vs_inputs = 0;
-
-   if (stage == MESA_SHADER_VERTEX) {
-      unsigned next_loc = 0;
-      uint32_t assigned_loc[PIPE_MAX_ATTRIBS];
-      for (unsigned i = 0; i < PIPE_MAX_ATTRIBS; ++i)
-         assigned_loc[i] = ~0u;
-
-      nir_foreach_shader_in_variable(var, nir) {
-         if (var->data.location >= VERT_ATTRIB_GENERIC0) {
-            const unsigned reg = var->data.location - VERT_ATTRIB_GENERIC0;
-            if (reg < PIPE_MAX_ATTRIBS) {
-               if (assigned_loc[reg] == ~0u) {
-                  assigned_loc[reg] = next_loc++;
-                  pShader->vs_input_driver_loc[reg] = (uint8_t)assigned_loc[reg];
-               }
-               var->data.driver_location = assigned_loc[reg];
-            } else {
-               var->data.driver_location = next_loc++;
-            }
-         } else {
-            var->data.driver_location = next_loc++;
-         }
-      }
-      nir->num_inputs = next_loc;
-      pShader->num_vs_inputs = next_loc;
-   } else {
-      nir_assign_io_var_locations(nir, nir_var_shader_in);
-   }
-
-   nir_assign_io_var_locations(nir, nir_var_shader_out);
 
    for (unsigned i = 0; i < PIPE_MAX_SHADER_OUTPUTS; ++i)
       pShader->output_mapping[i] = ~0u;
@@ -918,31 +1013,8 @@ ShaderCompileNIR(Device *pDevice,
    pShader->position_checked = true;
    pShader->output_resolved = true;
 
-   if (pDevice->screen->finalize_nir)
-      pDevice->screen->finalize_nir(pDevice->screen, nir, true);
-
-   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
-
-   BITSET_ZERO(nir->info.textures_used);
-   for (unsigned i = 0; i < pShader->resources.count && i < PIPE_MAX_SHADER_SAMPLER_VIEWS; ++i)
-      BITSET_SET(nir->info.textures_used, i);
-   nir->info.num_textures = pShader->resources.count;
-
-   BITSET_ZERO(nir->info.samplers_used);
-   nir->info.samplers_used[0] = samplers_mask;
-
-   BITSET_ZERO(nir->info.images_used);
-   BITSET_ZERO(nir->info.image_buffers);
-   BITSET_ZERO(nir->info.msaa_images);
-   nir->info.images_used[0] = images_mask;
-   nir->info.image_buffers[0] = image_buffers_mask;
-   nir->info.msaa_images[0] = msaa_images_mask;
-   nir->info.num_images = util_last_bit(images_mask);
-   nir->info.num_ubos = max_ubo_slot_plus_one;
-   if (images_mask)
-      nir->info.writes_memory = true;
-
-   nir_sweep(nir);
+   ShaderNIRFinalize(pDevice->screen, nir, pShader->resources.count, samplers_mask, images_mask,
+                     image_buffers_mask, msaa_images_mask, max_ubo_slot_plus_one);
 
    if (stage == MESA_SHADER_COMPUTE) {
       pShader->cs_block_size[0] = MAX2(nir->info.workgroup_size[0], 1u);

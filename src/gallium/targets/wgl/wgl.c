@@ -55,17 +55,12 @@
 #include <dwmframe.h>
 #include <drivers/directx/softgpu_2d_shared.h>
 
-#ifdef GALLIUM_SOFTPIPE
-#include "softpipe/sp_texture.h"
-#include "softpipe/sp_screen.h"
-#include "softpipe/sp_public.h"
+#ifndef GALLIUM_LLVMPIPE
+#error "mesa_gallium WGL requires GALLIUM_LLVMPIPE"
 #endif
-
-#ifdef GALLIUM_LLVMPIPE
 #include "llvmpipe/lp_texture.h"
 #include "llvmpipe/lp_screen.h"
 #include "llvmpipe/lp_public.h"
-#endif
 
 #ifdef GALLIUM_D3D12
 #include "d3d12/wgl/d3d12_wgl_public.h"
@@ -110,7 +105,7 @@ static bool use_crocus = false;
 static const char *created_driver_name = NULL;
 
 static bool wgl_can_compose(void);
-#if defined(GALLIUM_LLVMPIPE) || defined(GALLIUM_SOFTPIPE)
+#if defined(GALLIUM_LLVMPIPE)
 static bool wgl_softgpu_kmt_ready(void);
 static LUID wgl_softgpu_get_luid(void);
 #endif
@@ -120,6 +115,25 @@ struct stw_shared_surface {
    struct pipe_resource *resource;
 };
 #endif
+
+static bool
+wgl_umd_is_bridge_or_software(const WCHAR *path)
+{
+   const WCHAR *base = path;
+   const WCHAR *p;
+
+   if (!path || !path[0])
+      return true;
+
+   for (p = path; *p; ++p) {
+      if (*p == L'\\' || *p == L'/')
+         base = p + 1;
+   }
+
+   return _wcsicmp(base, L"d3d12vk.dll") == 0 ||
+          _wcsicmp(base, L"softgpud3d12.dll") == 0 ||
+          _wcsicmp(base, L"d3d10warp.dll") == 0;
+}
 
 static bool
 wgl_has_hardware_backend_adapter(bool require_d3d12_umd)
@@ -140,6 +154,7 @@ wgl_has_hardware_backend_adapter(bool require_d3d12_umd)
       D3DKMT_ADAPTERREGISTRYINFO reg_info;
       D3DKMT_QUERYADAPTERINFO query;
       bool is_sw = false;
+      bool can_render = true;
 
       memset(&adapter_type, 0, sizeof(adapter_type));
       memset(&query, 0, sizeof(query));
@@ -147,8 +162,12 @@ wgl_has_hardware_backend_adapter(bool require_d3d12_umd)
       query.Type = KMTQAITYPE_ADAPTERTYPE;
       query.pPrivateDriverData = &adapter_type;
       query.PrivateDriverDataSize = sizeof(adapter_type);
-      if (D3DKMTQueryAdapterInfo(&query) >= 0 && adapter_type.SoftwareDevice)
-         is_sw = true;
+      if (D3DKMTQueryAdapterInfo(&query) >= 0) {
+         if (adapter_type.SoftwareDevice)
+            is_sw = true;
+         if (!adapter_type.RenderSupported)
+            can_render = false;
+      }
 
       memset(&reg_info, 0, sizeof(reg_info));
       query.Type = KMTQAITYPE_ADAPTERREGISTRYINFO;
@@ -158,7 +177,7 @@ wgl_has_hardware_backend_adapter(bool require_d3d12_umd)
           wcsstr(reg_info.AdapterString, L"Basic") != NULL)
          is_sw = true;
 
-      if (!is_sw && !allow) {
+      if (!is_sw && can_render && !allow) {
          if (require_d3d12_umd) {
             D3DKMT_UMDFILENAMEINFO umd_name;
             memset(&umd_name, 0, sizeof(umd_name));
@@ -166,7 +185,8 @@ wgl_has_hardware_backend_adapter(bool require_d3d12_umd)
             query.Type = KMTQAITYPE_UMDRIVERNAME;
             query.pPrivateDriverData = &umd_name;
             query.PrivateDriverDataSize = sizeof(umd_name);
-            if (D3DKMTQueryAdapterInfo(&query) >= 0 && umd_name.UmdFileName[0])
+            if (D3DKMTQueryAdapterInfo(&query) >= 0 &&
+                !wgl_umd_is_bridge_or_software(umd_name.UmdFileName))
                allow = true;
          } else {
             allow = true;
@@ -236,11 +256,6 @@ wgl_screen_create_by_name(HDC hDC, const char* driver, struct sw_winsys *winsys)
          use_crocus = true;
    }
 #endif
-#ifdef GALLIUM_SOFTPIPE
-   if (strcmp(driver, "softpipe") == 0) {
-      screen = softpipe_create_screen(winsys);
-   }
-#endif
 
    return screen;
 }
@@ -274,9 +289,6 @@ wgl_screen_create(HDC hDC)
 #endif
 #if defined(GALLIUM_LLVMPIPE)
       "llvmpipe",
-#endif
-#if defined(GALLIUM_SOFTPIPE)
-      "softpipe",
 #endif
    };
 
@@ -379,12 +391,6 @@ wgl_present(struct pipe_screen *screen,
       return;
    }
 #endif
-
-#ifdef GALLIUM_SOFTPIPE
-   winsys = softpipe_screen(screen)->winsys,
-   dt = softpipe_resource(res)->dt,
-   gdi_sw_display(winsys, dt, hDC);
-#endif
 }
 
 
@@ -395,12 +401,8 @@ wgl_get_adapter_luid(struct pipe_screen* screen,
    LUID* adapter_luid)
 {
    (void)screen;
-#if defined(GALLIUM_LLVMPIPE) || defined(GALLIUM_SOFTPIPE)
-   if (
-#ifdef GALLIUM_LLVMPIPE
-       use_llvmpipe &&
-#endif
-       wgl_softgpu_kmt_ready()) {
+#if defined(GALLIUM_LLVMPIPE)
+   if (use_llvmpipe && wgl_softgpu_kmt_ready()) {
       *adapter_luid = wgl_softgpu_get_luid();
       return true;
    }
@@ -628,7 +630,7 @@ wgl_compose(struct pipe_screen *screen,
 }
 #endif
 
-#if defined(GALLIUM_LLVMPIPE) || defined(GALLIUM_SOFTPIPE)
+#if defined(GALLIUM_LLVMPIPE)
 struct wgl_softgpu_kmt_state
 {
    bool checked;
@@ -677,7 +679,7 @@ wgl_softgpu_kmt_init_once(void)
       if (!found &&
           D3DKMTQueryAdapterInfo(&query) >= 0 &&
           adapter_type.SoftwareDevice &&
-          adapter_type.DisplaySupported) {
+          adapter_type.RenderSupported) {
          chosen = infos[i];
          found = true;
       } else {
@@ -889,15 +891,8 @@ wgl_shared_texture_create(struct pipe_screen *screen,
       return resource;
    }
 #endif
-#if defined(GALLIUM_LLVMPIPE) || defined(GALLIUM_SOFTPIPE)
-   if (
-#ifdef GALLIUM_LLVMPIPE
-       use_llvmpipe ||
-#endif
-#ifdef GALLIUM_SOFTPIPE
-       strcmp(created_driver_name ? created_driver_name : "", "softpipe") == 0 ||
-#endif
-       false) {
+#if defined(GALLIUM_LLVMPIPE)
+   if (use_llvmpipe) {
       resource = wgl_softgpu_create_shared_texture(screen, templ, scanout, &global_share);
       *share = (HANDLE)(uintptr_t)global_share;
       return resource;
@@ -929,7 +924,7 @@ wgl_signal_completion(struct pipe_screen *screen,
       return complete;
    }
 #endif
-#if defined(GALLIUM_LLVMPIPE) || defined(GALLIUM_SOFTPIPE)
+#if defined(GALLIUM_LLVMPIPE)
    context->flush(context, &fence, PIPE_FLUSH_END_OF_FRAME);
    if (fence) {
       if (screen && screen->fence_finish)
@@ -985,10 +980,6 @@ wgl_can_compose(void)
 #endif
 #ifdef GALLIUM_LLVMPIPE
    if (use_llvmpipe)
-      return wgl_softgpu_kmt_ready();
-#endif
-#ifdef GALLIUM_SOFTPIPE
-   if (created_driver_name && strcmp(created_driver_name, "softpipe") == 0)
       return wgl_softgpu_kmt_ready();
 #endif
    return false;

@@ -17,6 +17,7 @@ function(mesa_d3d12_target_defaults target)
         "${MESA_DIRECTX_HEADERS_ROOT}/include"
         "${PROJECT_BINARY_DIR}/include"
         "${PROJECT_SOURCE_DIR}/include"
+        "${PROJECT_SOURCE_DIR}/include/winddk"
         "${PROJECT_BINARY_DIR}/src"
         "${PROJECT_SOURCE_DIR}/src"
         "${PROJECT_BINARY_DIR}/src/util"
@@ -103,3 +104,101 @@ target_link_libraries(mesa_gallium PRIVATE
     d3d12
     dxil_compiler
     "-lversion")
+
+if(MESA_LIBERNT_SOURCE_DIR)
+    add_library(d3d10d3d12 SHARED EXCLUDE_FROM_ALL
+        "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/Adapter.cpp"
+        "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/Debug.cpp"
+        "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/Device.cpp"
+        "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/Draw.cpp"
+        "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/DxgiFns.cpp"
+        "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/Format.cpp"
+        "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/InputAssembly.cpp"
+        "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/OutputMerger.cpp"
+        "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/Query.cpp"
+        "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/Rasterizer.cpp"
+        "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/Resource.cpp"
+        "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/Shader.cpp"
+        "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/ShaderDump.cpp"
+        "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/ShaderNIR.cpp"
+        "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/ShaderParse.c"
+        "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd/ShaderTGSI.c"
+        "${PROJECT_SOURCE_DIR}/src/gallium/targets/d3d10umd/d3d10_d3d12.c"
+        "${PROJECT_SOURCE_DIR}/src/gallium/targets/d3d10umd/d3d10d3d12.def")
+    mesa_target_defaults(d3d10d3d12)
+    target_include_directories(d3d10d3d12 BEFORE PRIVATE
+        "${MESA_LIBERNT_SOURCE_DIR}/sdk/include/ddk")
+    target_include_directories(d3d10d3d12 PRIVATE
+        "${PROJECT_BINARY_DIR}/include"
+        "${PROJECT_SOURCE_DIR}/include"
+        "${PROJECT_SOURCE_DIR}/include/winddk"
+        "${PROJECT_BINARY_DIR}/src"
+        "${PROJECT_SOURCE_DIR}/src"
+        "${PROJECT_BINARY_DIR}/src/util"
+        "${PROJECT_BINARY_DIR}/src/util/format"
+        "${PROJECT_BINARY_DIR}/src/compiler"
+        "${PROJECT_SOURCE_DIR}/src/compiler"
+        "${PROJECT_BINARY_DIR}/src/compiler/nir"
+        "${PROJECT_SOURCE_DIR}/src/compiler/nir"
+        "${PROJECT_SOURCE_DIR}/src/compiler/spirv"
+        "${PROJECT_SOURCE_DIR}/src/gallium/include"
+        "${PROJECT_BINARY_DIR}/src/gallium/auxiliary"
+        "${PROJECT_SOURCE_DIR}/src/gallium/auxiliary"
+        "${PROJECT_BINARY_DIR}/src/gallium/frontends/d3d10umd"
+        "${PROJECT_SOURCE_DIR}/src/gallium/frontends/d3d10umd"
+        "${PROJECT_BINARY_DIR}/src/gallium/drivers"
+        "${PROJECT_SOURCE_DIR}/src/gallium/drivers"
+        "${MESA_LIBERNT_SOURCE_DIR}/sdk/lib/3rdparty/vkd3d/include"
+        "${MESA_LIBERNT_INCLUDE_DIR}")
+    target_compile_definitions(d3d10d3d12 PRIVATE HAVE_VKD3D_SHADER=1)
+    target_compile_options(d3d10d3d12 PRIVATE
+        "-idirafter${MESA_LIBERNT_SOURCE_DIR}/sdk/include/psdk"
+        "$<$<COMPILE_LANGUAGE:C>:-DXXH_FORCE_ALIGN_CHECK=0>"
+        "$<$<COMPILE_LANGUAGE:C>:-DXXH_FORCE_MEMORY_ACCESS=0>")
+    target_link_libraries(d3d10d3d12 PRIVATE
+        "-Wl,-O1"
+        "-Wl,--gc-sections"
+        "-Wl,--nxcompat"
+        "-Wl,--dynamicbase"
+        gallium
+        d3d12
+        dxil_compiler
+        nir
+        compiler
+        mesa_util
+        mesa_util_simd
+        blake3
+        mesa_util_c11
+        vtn
+        xmlconfig
+        "${MESA_LIBERNT_BUILD_DIR}/sdk/lib/3rdparty/vkd3d/libvkd3d_shader_core.a")
+    if(MESA_V3D)
+        target_link_libraries(d3d10d3d12 PRIVATE
+            "${MESA_LIBERNT_BUILD_DIR}/sdk/lib/3rdparty/zlib/libzlib.a")
+    endif()
+    if(MESA_PROFILE STREQUAL "i386" OR MESA_PROFILE STREQUAL "amd64" OR MESA_PROFILE STREQUAL "llvm-amd64")
+        target_link_libraries(d3d10d3d12 PRIVATE
+            mesa_util_clflush
+            mesa_util_clflushopt
+            mesa_sse41)
+    endif()
+    target_link_libraries(d3d10d3d12 PRIVATE
+        "-static-libgcc"
+        "-static-libstdc++"
+        "-pthread"
+        ${MESA_LINK_LIBM}
+        "-lversion"
+        "-lole32"
+        "-luuid"
+        "-lntdll"
+        "-lkernel32"
+        "-luser32"
+        "-lgdi32"
+        "-ladvapi32"
+        ${MESA_LINK_SYNCHRONIZATION}
+        "-lws2_32")
+    set_target_properties(d3d10d3d12 PROPERTIES
+        PREFIX ""
+        LINKER_LANGUAGE CXX
+        RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/src/gallium/targets/d3d10umd")
+endif()

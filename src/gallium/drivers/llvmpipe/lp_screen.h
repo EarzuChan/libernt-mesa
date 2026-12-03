@@ -47,6 +47,7 @@
 
 struct sw_winsys;
 struct lp_cs_tpool;
+struct lp_shared_cache;
 
 struct llvmpipe_screen
 {
@@ -84,6 +85,7 @@ struct llvmpipe_screen
    unsigned char empty_mesh_payload[16384];
 
    struct disk_cache *disk_shader_cache;
+   struct lp_shared_cache *shared_shader_cache;
 
 #if defined(HAVE_LIBDRM) && defined(HAVE_LINUX_UDMABUF_H)
    int udmabuf_fd;

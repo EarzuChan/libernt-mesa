@@ -145,12 +145,18 @@ lp_build_const_double(struct gallivm_state *gallivm, float x)
 }
 
 
+#include "lp_bld_init.h"
+#include "lp_bld_misc.h"
+
 /** Return constant-valued pointer to int */
 static inline LLVMValueRef
 lp_build_const_int_pointer(struct gallivm_state *gallivm, const void *ptr)
 {
    LLVMTypeRef int_type;
    LLVMValueRef v;
+
+   if (gallivm->cache && ptr != NULL)
+      gallivm->cache->dont_cache = true;
 
    /* int type large enough to hold a pointer */
    int_type = LLVMIntTypeInContext(gallivm->context, 8 * sizeof(void *));

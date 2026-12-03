@@ -34,6 +34,7 @@
 #include "gallivm/lp_bld_const.h"
 #include "gallivm/lp_bld_debug.h"
 #include "gallivm/lp_bld_init.h"
+#include "gallivm/lp_bld_shared_cache.h"
 #include "gallivm/lp_bld_logic.h"
 #include "gallivm/lp_bld_intr.h"
 #include "gallivm/lp_bld_flow.h"
@@ -646,13 +647,37 @@ generate_setup_variant(const struct lp_setup_variant_key *key,
       goto fail;
 
    variant->no = setup_no++;
+   memcpy(&variant->key, key, key->size);
+
+   struct llvmpipe_screen *screen = llvmpipe_screen(lp->pipe.screen);
+   unsigned char setup_cache_key[BLAKE3_KEY_LEN];
+   if (screen->shared_shader_cache) {
+      blake3_hasher hash_ctx;
+      _mesa_blake3_init(&hash_ctx);
+      _mesa_blake3_update(&hash_ctx, key, key->size);
+      _mesa_blake3_final(&hash_ctx, setup_cache_key);
+
+      void *entries[LP_SHARED_CACHE_MAX_ENTRIES] = { 0 };
+      struct lp_shared_code *shared =
+         lp_shared_cache_lookup(screen->shared_shader_cache, LP_SHCACHE_STAGE_SETUP,
+                                setup_cache_key, 1, entries);
+      if (shared) {
+         variant->gallivm = gallivm_create_from_shared(shared);
+         if (variant->gallivm) {
+            variant->jit_function = (lp_jit_setup_triangle)entries[0];
+            return variant;
+         }
+         lp_shared_code_destroy(shared);
+      }
+   }
 
    char func_name[64];
    snprintf(func_name, sizeof(func_name), "setup_variant_%u",
             variant->no);
 
+   struct lp_cached_code cached = { 0 };
    struct gallivm_state *gallivm;
-   variant->gallivm = gallivm = gallivm_create(func_name, &lp->context, NULL);
+   variant->gallivm = gallivm = gallivm_create(func_name, &lp->context, &cached);
    if (!variant->gallivm) {
       goto fail;
    }
@@ -662,8 +687,6 @@ generate_setup_variant(const struct lp_setup_variant_key *key,
    if (LP_DEBUG & DEBUG_COUNTERS) {
       t0 = os_time_get();
    }
-
-   memcpy(&variant->key, key, key->size);
 
    /* Currently always deal with full 4-wide vertex attributes from
     * the vertices.
@@ -736,6 +759,27 @@ generate_setup_variant(const struct lp_setup_variant_key *key,
       gallivm_jit_function(gallivm, function, func_name);
    if (!variant->jit_function)
       goto fail;
+
+   if (screen->shared_shader_cache && cached.data && cached.data_size && !cached.dont_cache) {
+      const char *names[LP_SHARED_CACHE_MAX_ENTRIES] = { func_name };
+      if (lp_shared_cache_store(screen->shared_shader_cache, LP_SHCACHE_STAGE_SETUP,
+                                setup_cache_key, cached.data, cached.data_size, 1, names)) {
+         void *entries[LP_SHARED_CACHE_MAX_ENTRIES] = { 0 };
+         struct lp_shared_code *shared =
+            lp_shared_cache_lookup(screen->shared_shader_cache, LP_SHCACHE_STAGE_SETUP,
+                                   setup_cache_key, 1, entries);
+         if (shared && lp_shared_code_is_direct_exec(shared)) {
+            struct gallivm_state *shared_gvm = gallivm_create_from_shared(shared);
+            if (shared_gvm) {
+               gallivm_destroy_locked(variant->gallivm);
+               variant->gallivm = shared_gvm;
+               variant->jit_function = (lp_jit_setup_triangle)entries[0];
+               return variant;
+            }
+         }
+         lp_shared_code_destroy(shared);
+      }
+   }
 
    gallivm_free_ir(variant->gallivm);
 

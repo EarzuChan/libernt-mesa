@@ -429,4 +429,10 @@ draw_set_disk_cache_callbacks(struct draw_context *draw,
                                                     unsigned char ir_blake3_cache_key[BLAKE3_KEY_LEN]));
 
 
+struct lp_shared_cache;
+
+void
+draw_set_shared_cache(struct draw_context *draw,
+                      struct lp_shared_cache *shared_cache);
+
 #endif /* DRAW_CONTEXT_H */

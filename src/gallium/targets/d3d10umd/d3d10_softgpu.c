@@ -26,13 +26,11 @@
 #include "pipe/p_defines.h"
 #include "pipe/p_screen.h"
 #include "target-helpers/inline_debug_helper.h"
-#ifdef GALLIUM_LLVMPIPE
+#ifndef GALLIUM_LLVMPIPE
+#error "softgpud3d requires GALLIUM_LLVMPIPE"
+#endif
 #include "llvmpipe/lp_public.h"
 #include "llvmpipe/lp_texture.h"
-#endif
-#ifdef GALLIUM_SOFTPIPE
-#include "softpipe/sp_public.h"
-#endif
 
 #include "Resource.h"
 #include <drivers/directx/softgpu_2d_shared.h>
@@ -599,26 +597,14 @@ d3d10_create_screen(void *adapter, void *device, const void *callbacks)
       }
    }
 
-#ifdef GALLIUM_LLVMPIPE
    default_driver = "llvmpipe";
-#else
-   default_driver = "softpipe";
-#endif
    driver = debug_get_option("GALLIUM_DRIVER", default_driver);
 
-#ifdef GALLIUM_LLVMPIPE
-   if (strcmp(driver, "llvmpipe") == 0) {
+   if (!driver[0] || strcmp(driver, "llvmpipe") == 0) {
       screen = llvmpipe_create_screen(&ws->base);
       if (screen != NULL)
          ws->is_llvmpipe = true;
    }
-#else
-   (void)driver;
-#endif
-#ifdef GALLIUM_SOFTPIPE
-   if (screen == NULL)
-      screen = softpipe_create_screen(&ws->base);
-#endif
 
    if (screen == NULL) {
       softgpu_sw_destroy(&ws->base);

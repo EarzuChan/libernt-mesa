@@ -102,7 +102,14 @@ typedef struct lp_context_ref {
 #endif
    simple_mtx_t *mutex;
    bool owned;
+   bool transient;
 } lp_context_ref;
+
+static inline bool
+lp_context_is_valid(const lp_context_ref *context)
+{
+   return context != NULL && (context->transient || context->ref != NULL);
+}
 
 static inline void
 lp_context_create(lp_context_ref *context)
@@ -110,6 +117,7 @@ lp_context_create(lp_context_ref *context)
    assert(context != NULL);
 
    context->mutex = NULL;
+   context->transient = false;
 
 #if GALLIVM_USE_ORCJIT
 #if LLVM_VERSION_MAJOR >= 21
@@ -131,29 +139,32 @@ lp_context_create(lp_context_ref *context)
 #endif
 }
 
-/* Like lp_context_create, but also creates the mutex that serializes
- * LLVMContext access for shareable shaders. Only the screen's shared context
- * needs it; per-context users call lp_context_create.
+/* Lazy/transient context: initializes only the mutex with zero LLVM calls.
+ * Each gallivm compile allocates a fresh temporary LLVMContext and disposes
+ * it immediately in gallivm_free_ir() once machine code is emitted.
  */
 static inline void
 lp_context_create_thread_safe(lp_context_ref *context)
 {
    assert(context != NULL);
 
+   context->ref = NULL;
+#if GALLIVM_USE_ORCJIT
+   context->tsref = NULL;
+#endif
+   context->owned = false;
+   context->transient = false;
+
    simple_mtx_t *mutex = (simple_mtx_t *)malloc(sizeof(simple_mtx_t));
    if (!mutex) {
-      /* Caller checks ref == NULL to detect failure. */
-      context->ref = NULL;
-#if GALLIVM_USE_ORCJIT
-      context->tsref = NULL;
-#endif
-      context->owned = false;
+      context->mutex = NULL;
       return;
    }
    simple_mtx_init(mutex, mtx_plain);
 
-   lp_context_create(context);
    context->mutex = mutex;
+   context->owned = true;
+   context->transient = true;
 }
 
 static inline void
@@ -162,15 +173,22 @@ lp_context_destroy(lp_context_ref *context)
    assert(context != NULL);
    if (context->owned) {
 #if GALLIVM_USE_ORCJIT
-      LLVMOrcDisposeThreadSafeContext(context->tsref);
+      if (context->tsref) {
+         LLVMOrcDisposeThreadSafeContext(context->tsref);
+         context->tsref = NULL;
+      }
 #else
-      LLVMContextDispose(context->ref);
+      if (context->ref)
+         LLVMContextDispose(context->ref);
 #endif
       context->ref = NULL;
+      context->transient = false;
       if (context->mutex) {
          simple_mtx_destroy(context->mutex);
          free(context->mutex);
+         context->mutex = NULL;
       }
+      context->owned = false;
    }
 }
 

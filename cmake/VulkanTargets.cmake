@@ -74,12 +74,12 @@ mesa_vulkan_target_defaults(ws_null)
 target_sources(ws_null PRIVATE
     "${PROJECT_SOURCE_DIR}/src/gallium/winsys/sw/null/null_sw_winsys.c")
 
-add_library(lavapipe_st STATIC EXCLUDE_FROM_ALL)
-mesa_vulkan_target_defaults(lavapipe_st)
+add_library(vulkan_runtime_wsi STATIC EXCLUDE_FROM_ALL)
+mesa_vulkan_target_defaults(vulkan_runtime_wsi)
 set_source_files_properties(
     "${PROJECT_SOURCE_DIR}/src/vulkan/runtime/vk_instance.c"
     PROPERTIES COMPILE_DEFINITIONS VK_LITE_RUNTIME_INSTANCE=0)
-target_sources(lavapipe_st PRIVATE
+target_sources(vulkan_runtime_wsi PRIVATE
     # Vulkan WSI, folded into the archive to retain its weak entrypoints.
     "${PROJECT_SOURCE_DIR}/src/vulkan/wsi/wsi_common.c"
     "${PROJECT_SOURCE_DIR}/src/vulkan/wsi/wsi_common_win32.cpp"
@@ -157,8 +157,11 @@ target_sources(lavapipe_st PRIVATE
     "${PROJECT_SOURCE_DIR}/src/vulkan/runtime/radix_sort/radix_sort_vk.c"
     "${PROJECT_SOURCE_DIR}/src/vulkan/runtime/vk_acceleration_structure.c"
     "${PROJECT_SOURCE_DIR}/src/vulkan/runtime/vk_texcompress_astc.c"
-    "${PROJECT_SOURCE_DIR}/src/vulkan/runtime/vk_instance.c"
+    "${PROJECT_SOURCE_DIR}/src/vulkan/runtime/vk_instance.c")
 
+add_library(lavapipe_st STATIC EXCLUDE_FROM_ALL)
+mesa_vulkan_target_defaults(lavapipe_st)
+target_sources(lavapipe_st PRIVATE
     # Lavapipe state tracker.
     "${PROJECT_SOURCE_DIR}/src/gallium/frontends/lavapipe/nir/lvp_nir_lower_cooperative_matrix.c"
     "${PROJECT_SOURCE_DIR}/src/gallium/frontends/lavapipe/nir/lvp_nir_lower_descriptor_heaps.c"
@@ -198,6 +201,7 @@ target_sources(vulkan_lvp PRIVATE
 target_link_libraries(vulkan_lvp PRIVATE
     "-Wl,-O1"
     "-Wl,--whole-archive"
+    vulkan_runtime_wsi
     lavapipe_st
     "-Wl,--no-whole-archive"
     "-Wl,--nxcompat"
@@ -219,7 +223,12 @@ target_link_libraries(vulkan_lvp PRIVATE
     vulkan_util
     vtn
     ${MESA_LLVM_LIBRARIES}
-    "-Wl,--end-group"
+    "-Wl,--end-group")
+if(MESA_V3D)
+    target_link_libraries(vulkan_lvp PRIVATE
+        "${MESA_LIBERNT_BUILD_DIR}/sdk/lib/3rdparty/zlib/libzlib.a")
+endif()
+target_link_libraries(vulkan_lvp PRIVATE
     "-static-libgcc"
     "-static-libstdc++"
     "-pthread"

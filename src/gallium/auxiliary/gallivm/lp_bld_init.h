@@ -53,6 +53,7 @@ extern "C" {
 struct lp_cached_code;
 struct lp_jit_texture;
 struct lp_context_ref;
+struct lp_shared_code;
 
 struct gallivm_state
 {
@@ -71,6 +72,8 @@ struct gallivm_state
    LLVMMCJITMemoryManagerRef memorymgr;
    struct lp_generated_code *code;
 #endif
+   struct lp_shared_code *shared_code;
+   bool owns_context;
    LLVMContextRef context;
    /* Borrowed from the lp_context_ref; held across gallivm_destroy. */
    simple_mtx_t *context_mutex;
@@ -105,6 +108,9 @@ lp_build_init(void);
 struct gallivm_state *
 gallivm_create(const char *name, struct lp_context_ref *context,
                struct lp_cached_code *cache);
+
+struct gallivm_state *
+gallivm_create_from_shared(struct lp_shared_code *shared_code);
 
 void
 gallivm_destroy(struct gallivm_state *gallivm);

@@ -18,6 +18,7 @@
 #include "lp_bld_misc.h"
 #include "lp_bld_printf.h"
 #include "lp_bld_passmgr.h"
+#include "lp_bld_shared_cache.h"
 #include "lp_bld_type.h"
 
 #include <llvm/Config/llvm-config.h>
@@ -562,8 +563,17 @@ init_gallivm_state(struct gallivm_state *gallivm, const char *name,
 
    gallivm->cache = cache;
 
-   gallivm->_ts_context = context->tsref;
-   gallivm->context = context->ref;
+   if (context->transient) {
+      gallivm->context = LLVMContextCreate();
+      if (!gallivm->context)
+         return false;
+      gallivm->_ts_context = LLVMOrcCreateNewThreadSafeContextFromLLVMContext(gallivm->context);
+      gallivm->owns_context = true;
+   } else {
+      gallivm->_ts_context = context->tsref;
+      gallivm->context = context->ref;
+      gallivm->owns_context = false;
+   }
    gallivm->context_mutex = context->mutex;
 
    gallivm->module_name = LPJit::get_unique_name(name);
@@ -598,17 +608,45 @@ gallivm_create(const char *name, lp_context_ref *context,
    return gallivm;
 }
 
+struct gallivm_state *
+gallivm_create_from_shared(struct lp_shared_code *shared_code)
+{
+   struct gallivm_state *gallivm = CALLOC_STRUCT(gallivm_state);
+   if (!gallivm)
+      return NULL;
+   gallivm->shared_code = shared_code;
+   return gallivm;
+}
+
 void
 gallivm_destroy_locked(struct gallivm_state *gallivm)
 {
-   LPJit::remove_jd(gallivm->_per_module_jd);
-   gallivm->_per_module_jd = nullptr;
+   if (!gallivm)
+      return;
+   if (gallivm->shared_code) {
+      lp_shared_code_destroy(gallivm->shared_code);
+      gallivm->shared_code = NULL;
+      FREE(gallivm);
+      return;
+   }
+   if (gallivm->_per_module_jd) {
+      LPJit::remove_jd(gallivm->_per_module_jd);
+      gallivm->_per_module_jd = nullptr;
+   }
+   if (gallivm->owns_context && gallivm->_ts_context) {
+      LLVMOrcDisposeThreadSafeContext(gallivm->_ts_context);
+      gallivm->_ts_context = NULL;
+      gallivm->context = NULL;
+      gallivm->owns_context = false;
+   }
    FREE(gallivm);
 }
 
 void
 gallivm_destroy(struct gallivm_state *gallivm)
 {
+   if (!gallivm)
+      return;
    /* Serialize LLVMContext teardown against concurrent compiles. */
    simple_mtx_t *mutex = gallivm->context_mutex;
    if (mutex)
@@ -638,6 +676,11 @@ gallivm_free_ir(struct gallivm_state *gallivm)
       if (gallivm->cache->jit_obj_cache)
          lp_free_objcache(gallivm->cache->jit_obj_cache);
       free(gallivm->cache->data);
+   }
+
+   if (gallivm->owns_context && gallivm->_ts_context) {
+      LLVMOrcDisposeThreadSafeContext(gallivm->_ts_context);
+      gallivm->owns_context = false;
    }
 
    gallivm->target = NULL;

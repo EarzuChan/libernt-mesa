@@ -30,8 +30,10 @@
 
 #include "util/u_debug.h"
 #include "target-helpers/inline_debug_helper.h"
+#ifndef GALLIUM_LLVMPIPE
+#error "d3d10_gdi requires GALLIUM_LLVMPIPE"
+#endif
 #include "llvmpipe/lp_public.h"
-#include "softpipe/sp_public.h"
 #include "sw/gdi/gdi_sw_winsys.h"
 
 #include "winddk_compat.h"
@@ -107,24 +109,12 @@ d3d10_create_screen(void *adapter, void *device, const void *callbacks)
    if(!winsys)
       goto no_winsys;
 
-#ifdef GALLIUM_LLVMPIPE
    default_driver = "llvmpipe";
-#else
-   default_driver = "softpipe";
-#endif
 
    driver = debug_get_option("GALLIUM_DRIVER", default_driver);
 
-#ifdef GALLIUM_LLVMPIPE
-   if (strcmp(driver, "llvmpipe") == 0) {
+   if (!driver[0] || strcmp(driver, "llvmpipe") == 0) {
       screen = llvmpipe_create_screen( winsys );
-   }
-#else
-   (void)driver;
-#endif
-
-   if (screen == NULL) {
-      screen = softpipe_create_screen( winsys );
    }
 
    if (screen == NULL)

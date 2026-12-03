@@ -1292,6 +1292,14 @@ draw_set_disk_cache_callbacks(struct draw_context *draw,
 
 
 void
+draw_set_shared_cache(struct draw_context *draw,
+                      struct lp_shared_cache *shared_cache)
+{
+   draw->shared_cache = shared_cache;
+}
+
+
+void
 draw_set_constant_buffer_stride(struct draw_context *draw, unsigned num_bytes)
 {
    draw->constant_buffer_stride = num_bytes;
