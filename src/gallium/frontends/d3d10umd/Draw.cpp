@@ -215,8 +215,23 @@ ResolveShaderResources(Device *pDevice, mesa_shader_stage stage,
       unsigned count = MIN2(pShader->resources.count, max_views);
 
       LOG_UNSUPPORTED(pShader->resources.count > max_views);
-      for (unsigned i = 0; i < count; ++i)
-         views[i] = pDevice->sampler_views[stage][pShader->resources.slots[i]];
+      for (unsigned i = 0; i < count; ++i) {
+         ShaderResourceView *srv =
+            pDevice->srvs[stage][pShader->resources.slots[i]];
+         if (srv && srv->handle && srv->resource && !srv->resource->buffer &&
+             srv->applied_min_lod != srv->resource->min_lod) {
+            struct pipe_sampler_view desc = *srv->handle;
+            desc.u.tex.min_lod_clamp = srv->resource->min_lod;
+            struct pipe_sampler_view *new_view =
+               pipe->create_sampler_view(pipe, srv->handle->texture, &desc);
+            if (new_view) {
+               pipe->sampler_view_release(pipe, srv->handle);
+               srv->handle = new_view;
+               srv->applied_min_lod = srv->resource->min_lod;
+            }
+         }
+         views[i] = srv ? srv->handle : NULL;
+      }
    }
 
    pipe->set_sampler_views(pipe, stage, 0, max_views, 0, views);

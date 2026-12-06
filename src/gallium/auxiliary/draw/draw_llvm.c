@@ -524,6 +524,8 @@ draw_llvm_create_variant(struct draw_llvm *llvm,
    if (!variant)
       return NULL;
 
+   memset(variant, 0, sizeof(*variant));
+
    variant->shader = shader;
    memcpy(&variant->key, key, shader->variant_key_size);
 
@@ -2613,6 +2615,8 @@ draw_gs_llvm_create_variant(struct draw_llvm *llvm,
    if (!variant)
       return NULL;
 
+   memset(variant, 0, sizeof(*variant));
+
    variant->shader = shader;
 
    snprintf(module_name, sizeof(module_name), "draw_llvm_gs_variant%u",
@@ -3339,6 +3343,8 @@ draw_tcs_llvm_create_variant(struct draw_llvm *llvm,
    if (!variant)
       return NULL;
 
+   memset(variant, 0, sizeof(*variant));
+
    variant->shader = shader;
 
    snprintf(module_name, sizeof(module_name), "draw_llvm_tcs_variant%u",
@@ -3931,6 +3937,8 @@ draw_tes_llvm_create_variant(struct draw_llvm *llvm,
                     shader->variant_key_size - sizeof variant->key);
    if (!variant)
       return NULL;
+
+   memset(variant, 0, sizeof(*variant));
 
    variant->shader = shader;
 
